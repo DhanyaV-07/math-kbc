@@ -1,0 +1,29 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@import "katex/dist/katex.min.css";
+
+:root {
+  color-scheme: dark;
+}
+
+html,
+body {
+  background-color: #070b24;
+  color: #f8fafc;
+  overflow-x: hidden;
+}
+
+.kbc-bg {
+  background: radial-gradient(circle at 50% 0%, #1a2468 0%, #0a1033 55%, #05081a 100%);
+}
+
+.kbc-gold-border {
+  border: 1px solid rgba(245, 197, 66, 0.4);
+  box-shadow: 0 0 24px rgba(245, 197, 66, 0.08);
+}
+
+.katex {
+  font-size: 1.05em;
+}
