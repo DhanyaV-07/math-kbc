@@ -6,7 +6,6 @@ import Link from "next/link";
 import QRCode from "qrcode";
 import {
   AlertTriangle,
-  Bot,
   CheckCircle2,
   Clock,
   ExternalLink,
@@ -22,7 +21,6 @@ import {
   Trash2,
   UserPlus,
   Users,
-  XCircle,
 } from "lucide-react";
 import { supabase } from "@/lib/supabase";
 import { MathText } from "@/components/math/MathText";
@@ -174,8 +172,16 @@ export default function HostDashboardPage() {
           const a = payload.new as TeamAnswer;
           if (!a) return;
           setAnswers((prev) => {
-            const exists = prev.some((x) => x.id === a.id);
-            return exists ? prev.map((x) => (x.id === a.id ? a : x)) : [...prev, a];
+            const exists = prev.some(
+              (x) => x.id === a.id || (x.team_id === a.team_id && x.question_id === a.question_id)
+            );
+            return exists
+              ? prev.map((x) =>
+                  x.id === a.id || (x.team_id === a.team_id && x.question_id === a.question_id)
+                    ? a
+                    : x
+                )
+              : [...prev, a];
           });
         }
       )
@@ -715,10 +721,6 @@ export default function HostDashboardPage() {
                     className={`${
                       team.active_lifeline === "PHONE_WAITING"
                         ? "bg-cyan-500/15"
-                        : team.active_lifeline === "ASK_AI"
-                        ? "bg-purple-500/15"
-                        : team.is_eliminated
-                        ? "bg-rose-950/25 opacity-80"
                         : "hover:bg-kbc-deep/50"
                     }`}
                   >
@@ -733,18 +735,28 @@ export default function HostDashboardPage() {
                       </span>
                     </td>
                     <td className="px-3 py-3 font-mono text-slate-300">{team.starting_score}</td>
-                    <td className="px-3 py-3 font-mono text-emerald-300">+{team.kbc_score}</td>
-                    <td className="px-3 py-3 font-mono font-black text-amber-300 text-sm">
+                    <td
+                      className={`px-3 py-3 font-mono ${
+                        team.kbc_score < 0 ? "text-rose-300" : "text-emerald-300"
+                      }`}
+                    >
+                      {team.kbc_score >= 0 ? `+${team.kbc_score}` : team.kbc_score}
+                    </td>
+                    <td
+                      className={`px-3 py-3 font-mono font-black text-sm ${
+                        team.score < 0 ? "text-rose-300" : "text-amber-300"
+                      }`}
+                    >
                       {team.score}
                     </td>
                     <td className="px-3 py-3">
-                      {team.is_eliminated ? (
-                        <span className="px-2 py-0.5 rounded bg-rose-500/25 border border-rose-400/50 text-rose-200 font-bold">
-                          OUT
-                        </span>
-                      ) : ans?.locked_at && ans.selected_option ? (
+                      {ans?.selected_option ? (
                         <span className="px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/50 text-emerald-200 font-bold">
-                          Locked ({ans.selected_option})
+                          Picked ({ans.selected_option})
+                        </span>
+                      ) : room.status === "REVEALED" ? (
+                        <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-amber-200 font-bold">
+                          No Answer
                         </span>
                       ) : room.status === "ACTIVE" ? (
                         <span className="text-amber-200 animate-pulse">Thinking...</span>
@@ -785,16 +797,12 @@ export default function HostDashboardPage() {
                           </button>
                         </div>
                       )}
-                      {team.active_lifeline === "ASK_AI" && (
-                        <span className="px-2 py-1 rounded bg-purple-600 text-white font-black animate-pulse">
-                          🤖 USING ASK AI (MONITOR)
-                        </span>
-                      )}
                       {!team.active_lifeline && <span className="text-slate-600">—</span>}
                     </td>
                     <td className="px-3 py-3">
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-2">
                         <span
+                          title="50-50"
                           className={
                             team.used_5050 ? "text-slate-600 line-through" : "text-amber-300"
                           }
@@ -802,25 +810,24 @@ export default function HostDashboardPage() {
                           <Scissors className="w-3.5 h-3.5 inline" />
                         </span>
                         <span
+                          title="Phone a Friend"
                           className={
                             team.used_phone ? "text-slate-600 line-through" : "text-cyan-300"
                           }
                         >
                           <PhoneCall className="w-3.5 h-3.5 inline" />
                         </span>
-                        <span
-                          className={
-                            team.used_ai ? "text-slate-600 line-through" : "text-purple-300"
-                          }
-                        >
-                          <Bot className="w-3.5 h-3.5 inline" />
-                        </span>
                       </div>
                     </td>
                     <td className="px-3 py-3">
-                      {team.tab_warnings > 0 ? (
+                      {team.tab_warnings >= 2 ? (
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-500/25 border border-rose-400 text-rose-200 font-black">
-                          <AlertTriangle className="w-3 h-3" /> {team.tab_warnings}
+                          <AlertTriangle className="w-3 h-3" /> {team.tab_warnings} (-
+                          {(team.tab_warnings - 1) * 200})
+                        </span>
+                      ) : team.tab_warnings === 1 ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/25 border border-amber-400 text-amber-200 font-black">
+                          <AlertTriangle className="w-3 h-3" /> 1 (Warn)
                         </span>
                       ) : (
                         <span className="text-slate-600">0</span>
@@ -833,7 +840,10 @@ export default function HostDashboardPage() {
                           suppressHydrationWarning
                           title="Add +50 KBC pts"
                           onClick={() =>
-                            handleUpdateTeam(team.id, { kbc_score: team.kbc_score + 50 })
+                            handleUpdateTeam(team.id, {
+                              kbc_score: team.kbc_score + 50,
+                              score: team.score + 50,
+                            })
                           }
                           className="px-2 py-1 rounded bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30 font-bold"
                         >
@@ -844,27 +854,14 @@ export default function HostDashboardPage() {
                           suppressHydrationWarning
                           title="Subtract -50 KBC pts"
                           onClick={() =>
-                            handleUpdateTeam(team.id, { kbc_score: team.kbc_score - 50 })
+                            handleUpdateTeam(team.id, {
+                              kbc_score: team.kbc_score - 50,
+                              score: team.score - 50,
+                            })
                           }
                           className="px-2 py-1 rounded bg-amber-500/20 text-amber-300 hover:bg-amber-500/30 font-bold"
                         >
                           -50
-                        </button>
-                        <button
-                          type="button"
-                          suppressHydrationWarning
-                          title={team.is_eliminated ? "Restore team" : "Eliminate team"}
-                          onClick={() =>
-                            handleUpdateTeam(team.id, {
-                              is_eliminated: !team.is_eliminated,
-                              eliminated_reason: team.is_eliminated
-                                ? null
-                                : "Eliminated by Host override",
-                            })
-                          }
-                          className="px-2 py-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-200 font-bold"
-                        >
-                          {team.is_eliminated ? "Restore" : "Elim"}
                         </button>
                         {room.status === "LOBBY" && (
                           <button

@@ -3,7 +3,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useParams } from "next/navigation";
 import {
-  Bot,
   Clock,
   Crown,
   Monitor,
@@ -111,8 +110,16 @@ export default function StageProjectorPage() {
           const a = payload.new as TeamAnswer;
           if (!a) return;
           setAnswers((prev) => {
-            const exists = prev.some((x) => x.id === a.id);
-            return exists ? prev.map((x) => (x.id === a.id ? a : x)) : [...prev, a];
+            const exists = prev.some(
+              (x) => x.id === a.id || (x.team_id === a.team_id && x.question_id === a.question_id)
+            );
+            return exists
+              ? prev.map((x) =>
+                  x.id === a.id || (x.team_id === a.team_id && x.question_id === a.question_id)
+                    ? a
+                    : x
+                )
+              : [...prev, a];
           });
         }
       )
@@ -332,14 +339,12 @@ export default function StageProjectorPage() {
             <div className="space-y-2.5 overflow-y-auto pr-1">
               {rankedTeams.map((team, idx) => {
                 const rank = idx + 1;
-                const isTop = rank === 1 && !team.is_eliminated;
+                const isTop = rank === 1;
                 return (
                   <div
                     key={team.id}
                     className={`rounded-2xl border px-4 py-3.5 flex items-center justify-between gap-4 transition-all ${
-                      team.is_eliminated
-                        ? "bg-rose-950/30 border-rose-500/30 opacity-75"
-                        : isTop
+                      isTop
                         ? "bg-gradient-to-r from-amber-400/20 to-kbc-deep border-amber-400 shadow-md shadow-amber-500/15"
                         : "bg-kbc-deep/85 border-indigo-500/30"
                     }`}
@@ -364,11 +369,6 @@ export default function StageProjectorPage() {
                           <p className="text-lg font-extrabold text-white truncate">
                             {team.team_name}
                           </p>
-                          {team.is_eliminated && (
-                            <span className="px-2 py-0.5 rounded bg-rose-500/25 border border-rose-400/50 text-rose-200 text-[10px] font-black uppercase">
-                              ELIMINATED
-                            </span>
-                          )}
                         </div>
 
                         {/* Remaining / Active Lifeline Icons */}
@@ -396,29 +396,27 @@ export default function StageProjectorPage() {
                           >
                             <PhoneCall className="w-3 h-3" /> Phone
                           </span>
-                          <span
-                            title="Ask AI"
-                            className={`inline-flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded ${
-                              team.active_lifeline === "ASK_AI"
-                                ? "bg-purple-400/25 text-purple-200 animate-pulse font-bold"
-                                : team.used_ai
-                                ? "text-slate-600 line-through"
-                                : "bg-purple-400/10 text-purple-300"
-                            }`}
-                          >
-                            <Bot className="w-3 h-3" /> AI
-                          </span>
                         </div>
                       </div>
                     </div>
 
                     <div className="text-right shrink-0">
-                      <p className="text-2xl font-black text-amber-300 leading-none">
+                      <p
+                        className={`text-2xl font-black leading-none ${
+                          team.score < 0 ? "text-rose-300" : "text-amber-300"
+                        }`}
+                      >
                         {team.score}
                       </p>
                       <p className="text-[11px] text-slate-400 mt-1">
-                        {team.starting_score} +{" "}
-                        <span className="text-emerald-300 font-bold">+{team.kbc_score} KBC</span>
+                        {team.starting_score}{" "}
+                        <span
+                          className={`font-bold ${
+                            team.kbc_score < 0 ? "text-rose-300" : "text-emerald-300"
+                          }`}
+                        >
+                          {team.kbc_score >= 0 ? `+${team.kbc_score}` : team.kbc_score} KBC
+                        </span>
                       </p>
                     </div>
                   </div>
