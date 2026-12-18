@@ -11,7 +11,7 @@ import {
   QUESTION_DURATION_MS,
 } from "@/lib/game-engine/rules";
 import type { GameRoom, OptionLetter, Question, Team } from "@/lib/types";
-
+export const dynamic = "force-dynamic";
 export async function GET() {
   return NextResponse.json({ serverTime: new Date().toISOString() });
 }
