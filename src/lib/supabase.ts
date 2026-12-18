@@ -1,7 +1,7 @@
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
 
-const FALLBACK_URL = "https://placeholder.supabase.co";
-const FALLBACK_KEY = "placeholder-key";
+const FALLBACK_URL = "https://jdkqxkvqyedxqbhumqyk.supabase.co";
+const FALLBACK_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Impka3F4a3ZxeWVkeHFiaHVtcXlrIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTczMDYwMTQsImV4cCI6MjExMjg4MjAxNH0.D4_9LySnKIbpDWnTlIZS2pdh26yp4_j8HZqetgry9Lw";
 
 function pickValidUrl(): string {
   const candidates = [
