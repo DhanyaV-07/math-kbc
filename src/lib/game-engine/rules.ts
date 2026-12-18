@@ -25,11 +25,8 @@ export function generateVolunteerPin(): string {
 
 export function canUseLifeline(
   team: Team,
-  type: "5050" | "PHONE" | "AI"
+  type: "5050" | "PHONE"
 ): { allowed: boolean; reason?: string } {
-  if (team.is_eliminated) {
-    return { allowed: false, reason: "Eliminated teams cannot use lifelines." };
-  }
   if (team.lifelines_used_this_q >= MAX_LIFELINES_PER_QUESTION) {
     return {
       allowed: false,
@@ -41,9 +38,6 @@ export function canUseLifeline(
   }
   if (type === "PHONE" && team.used_phone) {
     return { allowed: false, reason: "Phone a Friend already used in this wave." };
-  }
-  if (type === "AI" && team.used_ai) {
-    return { allowed: false, reason: "Ask AI already used in this wave." };
   }
   return { allowed: true };
 }
@@ -113,12 +107,12 @@ export function evaluateAnswer(
   points: number
 ): { isCorrect: boolean; pointsAwarded: number; shouldEliminate: boolean } {
   if (!selectedOption) {
-    return { isCorrect: false, pointsAwarded: 0, shouldEliminate: true };
+    return { isCorrect: false, pointsAwarded: -10, shouldEliminate: false };
   }
   const isCorrect = selectedOption === correctOption;
   return {
     isCorrect,
-    pointsAwarded: isCorrect ? points : 0,
+    pointsAwarded: isCorrect ? points : -Math.round(points * 0.2),
     shouldEliminate: false,
   };
 }
@@ -126,8 +120,7 @@ export function evaluateAnswer(
 /**
  * Sorts teams for the live leaderboard:
  * 1. Highest total score (starting_score + kbc_score)
- * 2. Active teams above eliminated teams on ties
- * 3. Earlier average/latest lock time or alphabetical tie-breaker
+ * 2. Earlier lock time or alphabetical tie-breaker
  */
 export function sortLeaderboard(
   teams: Team[],
@@ -136,9 +129,6 @@ export function sortLeaderboard(
   return [...teams].sort((a, b) => {
     const scoreDiff = b.score - a.score;
     if (scoreDiff !== 0) return scoreDiff;
-    if (a.is_eliminated !== b.is_eliminated) {
-      return a.is_eliminated ? 1 : -1;
-    }
     if (answersByTeam) {
       const lockA = answersByTeam.get(a.id)?.locked_at;
       const lockB = answersByTeam.get(b.id)?.locked_at;
@@ -153,7 +143,7 @@ export function sortLeaderboard(
 }
 
 /**
- * Parses bulk roster paste lines like "Team Alpha, 250" or "Team Beta - 100" or "Team Gamma"
+ * Parses bulk roster paste lines like "Team Alpha, 250" or "Team Beta"
  */
 export function parseBulkRoster(
   input: string

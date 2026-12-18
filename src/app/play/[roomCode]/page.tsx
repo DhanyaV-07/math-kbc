@@ -4,16 +4,13 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useParams } from "next/navigation";
 import {
   AlertTriangle,
-  Bot,
   CheckCircle2,
   Clock,
-  Lock,
   PhoneCall,
   Scissors,
   ShieldAlert,
   Sparkles,
   Trophy,
-  XCircle,
 } from "lucide-react";
 import { supabase } from "@/lib/supabase";
 import { MathText } from "@/components/math/MathText";
@@ -40,11 +37,17 @@ export default function PlayRoomPage() {
   const [myTeamId, setMyTeamId] = useState<string | null>(null);
   const [myAnswer, setMyAnswer] = useState<TeamAnswer | null>(null);
   const [selectedOption, setSelectedOption] = useState<OptionLetter | null>(null);
+  const [savingOption, setSavingOption] = useState<OptionLetter | null>(null);
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [clockOffsetMs, setClockOffsetMs] = useState(0);
 
-  // Phone-a-Friend modal state
+  // Refs to prevent race conditions when switching answers quickly
+  const saveSeqRef = useRef(0);
+  const savingCountRef = useRef(0);
+  const lastSavedOptionRef = useRef<OptionLetter | null>(null);
+
+  // Phone-a-Friend state
   const [volunteerPinInput, setVolunteerPinInput] = useState("");
   const [phoneError, setPhoneError] = useState("");
   const [callRemainingSec, setCallRemainingSec] = useState(60);
@@ -56,6 +59,10 @@ export default function PlayRoomPage() {
     () => teams.find((t) => t.id === myTeamId) ?? null,
     [teams, myTeamId]
   );
+
+  const isPhoneFrozen =
+    myTeam?.active_lifeline === "PHONE_WAITING" ||
+    myTeam?.active_lifeline === "PHONE_CALLING";
 
   const currentQuestion = useMemo(() => {
     if (!room || room.current_q_index < 1) return null;
@@ -113,7 +120,8 @@ export default function PlayRoomPage() {
     setTeams((tData ?? []) as Team[]);
 
     // Auto-reconnect saved team from localStorage
-    const savedTeamId = typeof window !== "undefined" ? localStorage.getItem(storageKey) : null;
+    const savedTeamId =
+      typeof window !== "undefined" ? localStorage.getItem(storageKey) : null;
     if (savedTeamId && (tData ?? []).some((t) => t.id === savedTeamId)) {
       setMyTeamId(savedTeamId);
     }
@@ -126,9 +134,13 @@ export default function PlayRoomPage() {
 
   // Fetch myAnswer whenever currentQuestion or myTeamId changes
   const fetchMyAnswer = useCallback(async () => {
+    saveSeqRef.current += 1;
+    setSavingOption(null);
+
     if (!myTeamId || !currentQuestion) {
       setMyAnswer(null);
       setSelectedOption(null);
+      lastSavedOptionRef.current = null;
       return;
     }
     const { data } = await supabase
@@ -140,6 +152,7 @@ export default function PlayRoomPage() {
 
     setMyAnswer(data ?? null);
     setSelectedOption(data?.selected_option ?? null);
+    lastSavedOptionRef.current = data?.selected_option ?? null;
   }, [myTeamId, currentQuestion]);
 
   useEffect(() => {
@@ -200,7 +213,10 @@ export default function PlayRoomPage() {
           const ans = payload.new as TeamAnswer;
           if (ans && ans.team_id === myTeamId && ans.question_id === currentQuestion?.id) {
             setMyAnswer(ans);
-            if (ans.selected_option) setSelectedOption(ans.selected_option);
+            if (savingCountRef.current === 0) {
+              setSelectedOption(ans.selected_option ?? null);
+              lastSavedOptionRef.current = ans.selected_option ?? null;
+            }
           }
         }
       )
@@ -228,40 +244,29 @@ export default function PlayRoomPage() {
     return data;
   }, []);
 
-  // Auto-timeout & anti-cheat hook
-  const handleTimeoutEliminate = useCallback(async () => {
-    if (!room || !myTeamId || !currentQuestion) return;
-    try {
-      await callAction({
-        action: "TIMEOUT_ELIMINATE",
-        roomId: room.id,
-        teamId: myTeamId,
-        questionId: currentQuestion.id,
-      });
-    } catch {
-      // handled via realtime state
-    }
-  }, [room, myTeamId, currentQuestion, callAction]);
+  // No elimination on timeout
+  const handleTimeoutNoOp = useCallback(async () => {}, []);
 
   const handleTabWarning = useCallback(async () => {
     if (!myTeamId) return;
     try {
-      await callAction({ action: "TAB_WARNING", teamId: myTeamId });
+      const data = await callAction({ action: "TAB_WARNING", teamId: myTeamId });
+      if (data.penalty_applied && data.penalty_applied < 0) {
+        showToast(`Tab switch penalty: ${data.penalty_applied} pts!`);
+      }
     } catch {
       // ignore network blips
     }
-  }, [myTeamId, callAction]);
-
-  const hasLocked = Boolean(myAnswer?.locked_at && myAnswer?.selected_option);
+  }, [myTeamId, callAction, showToast]);
 
   const { remainingMs, remainingSeconds, showTabWarningBanner, dismissTabWarning } =
     useParticipantGuard({
       room,
       team: myTeam,
       questionId: currentQuestion?.id ?? null,
-      hasLocked,
+      hasLocked: false,
       clockOffsetMs,
-      onTimeoutEliminate: handleTimeoutEliminate,
+      onTimeoutEliminate: handleTimeoutNoOp,
       onTabWarning: handleTabWarning,
     });
 
@@ -303,28 +308,56 @@ export default function PlayRoomPage() {
     }
   };
 
-  const handleLockAnswer = async () => {
-    if (!room || !myTeamId || !currentQuestion || !selectedOption || hasLocked) return;
-    setBusy(true);
+  const hiddenOptions = myAnswer?.hidden_options ?? [];
+
+  const handleSelectOption = async (letter: OptionLetter) => {
+    if (
+      !room ||
+      !myTeamId ||
+      !currentQuestion ||
+      room.status !== "ACTIVE" ||
+      isPhoneFrozen ||
+      remainingMs <= 0 ||
+      hiddenOptions.includes(letter) ||
+      selectedOption === letter
+    ) {
+      return;
+    }
+
+    const seq = ++saveSeqRef.current;
+    savingCountRef.current += 1;
+    setSelectedOption(letter);
+    setSavingOption(letter);
+
     try {
       const data = await callAction({
         action: "LOCK_ANSWER",
         roomId: room.id,
         teamId: myTeamId,
         questionId: currentQuestion.id,
-        selectedOption,
+        selectedOption: letter,
       });
-      if (data.answer) setMyAnswer(data.answer);
-      showToast(`Locked Option ${selectedOption}!`);
+      if (seq === saveSeqRef.current && data.answer) {
+        setMyAnswer(data.answer);
+        lastSavedOptionRef.current = data.answer.selected_option ?? letter;
+      }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "Failed to lock answer");
+      if (seq === saveSeqRef.current) {
+        setSelectedOption(lastSavedOptionRef.current);
+        showToast(
+          err instanceof Error ? err.message : "Could not save choice — tap again"
+        );
+      }
     } finally {
-      setBusy(false);
+      savingCountRef.current = Math.max(0, savingCountRef.current - 1);
+      if (seq === saveSeqRef.current) {
+        setSavingOption(null);
+      }
     }
   };
 
-  const handleUseLifeline = async (lifeline: "5050" | "PHONE" | "AI") => {
-    if (!room || !myTeam || !currentQuestion || hasLocked) return;
+  const handleUseLifeline = async (lifeline: "5050" | "PHONE") => {
+    if (!room || !myTeam || !currentQuestion || isPhoneFrozen || remainingMs <= 0) return;
     const check = canUseLifeline(myTeam, lifeline);
     if (!check.allowed) {
       showToast(check.reason || "Lifeline unavailable");
@@ -340,23 +373,22 @@ export default function PlayRoomPage() {
         lifeline,
       });
       if (lifeline === "5050" && data.hiddenOptions) {
+        saveSeqRef.current += 1;
+        setSavingOption(null);
         setMyAnswer((prev) => ({
           id: prev?.id ?? "temp",
           room_id: room.id,
           team_id: myTeam.id,
           question_id: currentQuestion.id,
-          selected_option: prev?.selected_option ?? null,
+          selected_option: null,
           is_correct: false,
           points_awarded: 0,
           hidden_options: data.hiddenOptions,
-          locked_at: prev?.locked_at ?? null,
+          locked_at: null,
         }));
-        if (selectedOption && data.hiddenOptions.includes(selectedOption)) {
-          setSelectedOption(null);
-        }
-        showToast("50-50 Applied! 2 wrong options removed.");
-      } else if (lifeline === "AI") {
-        showToast("Ask AI activated! Volunteer notified to supervise.");
+        setSelectedOption(null);
+        lastSavedOptionRef.current = null;
+        showToast("50-50 Applied! 2 wrong options removed — pick from the remaining 2.");
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Lifeline failed");
@@ -466,7 +498,9 @@ export default function PlayRoomPage() {
                   <p className="font-bold text-white truncate">{t.team_name}</p>
                   <p className="text-xs text-amber-300 font-medium">
                     Carry-Over: {t.starting_score} pts
-                    {t.kbc_score > 0 ? ` • KBC: +${t.kbc_score}` : ""}
+                    {t.kbc_score !== 0
+                      ? ` • KBC: ${t.kbc_score > 0 ? "+" : ""}${t.kbc_score}`
+                      : ""}
                   </p>
                 </div>
 
@@ -502,8 +536,8 @@ export default function PlayRoomPage() {
   // ---------------------------------------------------------------------------
   // SCREEN 2: Active Participant Game Screen (360px–430px Optimized)
   // ---------------------------------------------------------------------------
-  const hiddenOptions = myAnswer?.hidden_options ?? [];
   const timerPct = Math.min(100, Math.max(0, (remainingMs / QUESTION_DURATION_MS) * 100));
+  const lifelinesUsedWave = (myTeam.used_5050 ? 1 : 0) + (myTeam.used_phone ? 1 : 0);
   const optionText = (letter: OptionLetter) => {
     if (!currentQuestion) return "";
     if (letter === "A") return currentQuestion.option_a;
@@ -527,22 +561,35 @@ export default function PlayRoomPage() {
             Total Score
           </p>
           <p className="text-lg font-black text-amber-400 leading-tight">
-            {myTeam.score} <span className="text-[11px] font-semibold text-slate-300">pts</span>
+            {myTeam.score}{" "}
+            <span className="text-[11px] font-semibold text-slate-300">pts</span>
           </p>
         </div>
       </header>
 
-      {/* Anti-Cheat Tab Warning Banner */}
+      {/* Anti-Cheat Tab Warning / Penalty Banner */}
       {showTabWarningBanner && (
         <div className="rounded-xl bg-rose-600/95 border border-rose-300 px-3.5 py-2.5 flex items-start justify-between gap-2 animate-pulse">
           <div className="flex items-start gap-2">
             <ShieldAlert className="w-5 h-5 text-white shrink-0 mt-0.5" />
             <div className="text-xs text-white">
-              <p className="font-extrabold">ANTI-CHEAT WARNING!</p>
-              <p>
-                Tab switch / minimize detected ({myTeam.tab_warnings} logged). Stay on this
-                screen — the Host has been alerted.
-              </p>
+              {myTeam.tab_warnings >= 2 ? (
+                <>
+                  <p className="font-extrabold">PENALTY APPLIED: -200 PTS!</p>
+                  <p>
+                    Tab switch / minimize detected ({myTeam.tab_warnings} logged). -200 pts
+                    deducted — stay on this screen!
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p className="font-extrabold">WARNING 1: STAY ON THIS TAB!</p>
+                  <p>
+                    Tab switch / minimize detected ({myTeam.tab_warnings || 1} logged).
+                    Another switch will deduct -200 points.
+                  </p>
+                </>
+              )}
             </div>
           </div>
           <button
@@ -563,28 +610,7 @@ export default function PlayRoomPage() {
         </div>
       )}
 
-      {/* ELIMINATED LOCKOUT STATE */}
-      {myTeam.is_eliminated ? (
-        <section className="flex-1 rounded-2xl bg-rose-950/50 border border-rose-500/50 p-6 flex flex-col items-center justify-center text-center gap-3">
-          <XCircle className="w-14 h-14 text-rose-400" />
-          <h2 className="text-2xl font-black text-rose-200">OUT OF GAME</h2>
-          <p className="text-xs text-rose-200/80">
-            {myTeam.eliminated_reason || "Timed out without locking an answer."}
-          </p>
-          <div className="mt-2 rounded-xl bg-kbc-navy/80 border border-amber-400/40 px-5 py-3">
-            <p className="text-[11px] uppercase tracking-wider text-slate-400">
-              Final Preserved Event Total
-            </p>
-            <p className="text-3xl font-black text-amber-400">{myTeam.score} pts</p>
-            <p className="text-[11px] text-slate-400 mt-0.5">
-              Starting: {myTeam.starting_score} + KBC: {myTeam.kbc_score}
-            </p>
-          </div>
-          <p className="text-xs text-slate-400 mt-2">
-            Watch the Stage Projector to see who wins this wave!
-          </p>
-        </section>
-      ) : room.status === "LOBBY" ? (
+      {room.status === "LOBBY" ? (
         /* LOBBY WAITING STATE */
         <section className="flex-1 rounded-2xl bg-kbc-card/85 kbc-gold-border p-6 flex flex-col items-center justify-center text-center gap-3">
           <Sparkles className="w-12 h-12 text-amber-400 animate-pulse" />
@@ -595,10 +621,10 @@ export default function PlayRoomPage() {
           </p>
           <div className="rounded-xl bg-kbc-navy/70 border border-indigo-500/30 p-3.5 text-left text-xs text-slate-300 space-y-1.5 w-full">
             <p className="font-bold text-amber-300">Quick Rules:</p>
-            <p>• 8 questions, 30 seconds each. Lock in before time runs out!</p>
-            <p>• Wrong answer = +0 pts (you STAY in the game).</p>
-            <p>• No answer before 0s = ELIMINATED (points kept).</p>
-            <p>• Lifelines: 50-50, Phone a Friend, Ask AI (max 2 per question).</p>
+            <p>• 8 questions, 30s each. Your last tapped option at 0s counts!</p>
+            <p>• Wrong answer = -20% pts • No answer = -10 pts (no elimination).</p>
+            <p>• 2 lifelines total for the wave: 50-50 and Phone a Friend.</p>
+            <p>• Tab switch: 1st = warning, 2nd+ = -200 pts penalty.</p>
           </div>
           <p className="text-xs text-cyan-300 animate-pulse font-semibold mt-1">
             Waiting for Host to push Question 1...
@@ -614,10 +640,13 @@ export default function PlayRoomPage() {
             <p className="text-xs text-slate-400 uppercase">Final Total</p>
             <p className="text-4xl font-black text-amber-400">{myTeam.score} pts</p>
             <p className="text-xs text-slate-400 mt-1">
-              Starting: {myTeam.starting_score} + KBC Earned: +{myTeam.kbc_score}
+              Starting: {myTeam.starting_score} • KBC:{" "}
+              {myTeam.kbc_score >= 0 ? `+${myTeam.kbc_score}` : myTeam.kbc_score}
             </p>
           </div>
-          <p className="text-xs text-slate-400">Check the Stage Projector for final rankings!</p>
+          <p className="text-xs text-slate-400">
+            Check the Stage Projector for final rankings!
+          </p>
         </section>
       ) : currentQuestion ? (
         /* ACTIVE / PAUSED / REVEALED QUESTION VIEW */
@@ -633,7 +662,7 @@ export default function PlayRoomPage() {
               </span>
               <span
                 className={`flex items-center gap-1 font-mono text-sm ${
-                  room.status === "PAUSED"
+                  isPhoneFrozen || room.status === "PAUSED"
                     ? "text-cyan-300"
                     : remainingSeconds <= 8 && room.status === "ACTIVE"
                     ? "text-rose-400 animate-pulse"
@@ -643,6 +672,8 @@ export default function PlayRoomPage() {
                 <Clock className="w-4 h-4" />
                 {room.status === "REVEALED"
                   ? "REVEALED"
+                  : isPhoneFrozen
+                  ? `FROZEN (${remainingSeconds}s)`
                   : room.status === "PAUSED"
                   ? `PAUSED (${remainingSeconds}s)`
                   : `${remainingSeconds}s`}
@@ -651,12 +682,82 @@ export default function PlayRoomPage() {
             <div className="h-2 w-full rounded-full bg-slate-800 overflow-hidden">
               <div
                 className={`h-full transition-all duration-100 ${
-                  remainingSeconds <= 8 ? "bg-rose-500" : "bg-gradient-to-r from-amber-400 to-cyan-400"
+                  isPhoneFrozen
+                    ? "bg-cyan-400"
+                    : remainingSeconds <= 8
+                    ? "bg-rose-500"
+                    : "bg-gradient-to-r from-amber-400 to-cyan-400"
                 }`}
                 style={{ width: `${room.status === "REVEALED" ? 0 : timerPct}%` }}
               />
             </div>
           </div>
+
+          {/* Inline Phone-a-Friend Panel (keeps Question & Options visible below) */}
+          {isPhoneFrozen && (
+            <div className="rounded-2xl bg-cyan-950/80 border-2 border-cyan-400/70 p-4 text-center space-y-3 shadow-lg shadow-cyan-500/10">
+              {myTeam.active_lifeline === "PHONE_WAITING" ? (
+                <>
+                  <div className="flex items-center justify-center gap-2 text-cyan-300 font-black text-sm">
+                    <PhoneCall className="w-5 h-5 animate-bounce" />
+                    <span>PHONE A FRIEND — TIMER FROZEN ({remainingSeconds}s)</span>
+                  </div>
+                  <p className="text-xs text-slate-200">
+                    Read the question and options below. Volunteer: enter PIN to start the
+                    60s call.
+                  </p>
+                  <form onSubmit={handleStartCallWithPin} className="space-y-2.5">
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={4}
+                      value={volunteerPinInput}
+                      onChange={(e) => setVolunteerPinInput(e.target.value)}
+                      placeholder="4-Digit Volunteer PIN"
+                      suppressHydrationWarning
+                      className="w-full rounded-xl bg-kbc-navy border border-cyan-400/50 px-4 py-2.5 text-center text-lg font-mono tracking-[0.4em] text-white"
+                    />
+                    {phoneError && (
+                      <p className="text-xs text-rose-400 font-semibold">{phoneError}</p>
+                    )}
+                    <button
+                      type="submit"
+                      disabled={busy || volunteerPinInput.length < 4}
+                      suppressHydrationWarning
+                      className="w-full rounded-xl bg-cyan-400 hover:bg-cyan-300 disabled:opacity-40 text-kbc-navy font-black py-2.5 text-xs"
+                    >
+                      Volunteer: Start 60s Call Timer
+                    </button>
+                  </form>
+                </>
+              ) : (
+                <>
+                  <div className="flex items-center justify-between gap-2 px-1">
+                    <div className="flex items-center gap-2 text-cyan-300 font-black text-sm">
+                      <PhoneCall className="w-5 h-5 animate-pulse" />
+                      <span>60s Call Running</span>
+                    </div>
+                    <span className="text-3xl font-mono font-black text-amber-400">
+                      {callRemainingSec}s
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-200">
+                    Read the question &amp; options below aloud. Your {remainingSeconds}s
+                    timer resumes automatically when the call ends.
+                  </p>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    suppressHydrationWarning
+                    onClick={handleEndCallEarly}
+                    className="w-full rounded-xl bg-amber-400 hover:bg-amber-300 text-kbc-navy font-extrabold py-2.5 text-xs"
+                  >
+                    End Call Early &amp; Resume {remainingSeconds}s Timer
+                  </button>
+                </>
+              )}
+            </div>
+          )}
 
           {/* Question Card */}
           <div className="rounded-2xl bg-kbc-card/95 kbc-gold-border p-4 space-y-3">
@@ -672,7 +773,7 @@ export default function PlayRoomPage() {
             )}
           </div>
 
-          {/* 4 Touch-Friendly Option Buttons */}
+          {/* 4 Touch-Friendly Option Buttons (Tap to select & auto-save) */}
           <div className="grid grid-cols-1 gap-2.5">
             {OPTIONS.map((letter) => {
               const isHidden = hiddenOptions.includes(letter);
@@ -708,14 +809,19 @@ export default function PlayRoomPage() {
                   "bg-amber-400/20 border-amber-400 text-amber-100 ring-1 ring-amber-400";
               }
 
+              const isDisabled =
+                room.status !== "ACTIVE" || isPhoneFrozen || remainingMs <= 0;
+
               return (
                 <button
                   key={letter}
                   type="button"
-                  disabled={hasLocked || room.status !== "ACTIVE" || busy}
+                  disabled={isDisabled}
                   suppressHydrationWarning
-                  onClick={() => setSelectedOption(letter)}
-                  className={`w-full text-left rounded-xl border px-3.5 py-3 flex items-start gap-3 transition active:scale-[0.99] ${btnStyle}`}
+                  onClick={() => handleSelectOption(letter)}
+                  className={`w-full text-left rounded-xl border px-3.5 py-3 flex items-start gap-3 transition ${
+                    isDisabled ? "cursor-default" : "active:scale-[0.99]"
+                  } ${btnStyle}`}
                 >
                   <span className="shrink-0 w-7 h-7 rounded-lg bg-kbc-navy/90 border border-amber-400/40 flex items-center justify-center font-mono font-extrabold text-xs text-amber-300 mt-0.5">
                     {letter}
@@ -728,25 +834,48 @@ export default function PlayRoomPage() {
             })}
           </div>
 
-          {/* Lock Answer / Locked Status / Post-Reveal Banner */}
-          {room.status === "ACTIVE" && !hasLocked && (
-            <button
-              type="button"
-              disabled={!selectedOption || busy}
-              suppressHydrationWarning
-              onClick={handleLockAnswer}
-              className="w-full rounded-xl bg-gradient-to-r from-amber-400 to-amber-500 disabled:from-slate-700 disabled:to-slate-700 disabled:text-slate-400 text-kbc-navy font-black py-3.5 text-base flex items-center justify-center gap-2 shadow-lg transition active:scale-[0.99]"
-            >
-              <Lock className="w-5 h-5" />
-              {selectedOption ? `Lock Answer (${selectedOption})` : "Select an Option to Lock"}
-            </button>
+          {/* Selection Status / Time Up / Post-Reveal Banner */}
+          {room.status === "ACTIVE" && isPhoneFrozen && (
+            <div className="rounded-xl bg-cyan-500/10 border border-cyan-400/40 px-4 py-2.5 text-center">
+              <p className="text-xs font-semibold text-cyan-200">
+                Options unlock as soon as the call ends and your timer resumes.
+              </p>
+            </div>
           )}
 
-          {room.status === "ACTIVE" && hasLocked && (
-            <div className="rounded-xl bg-emerald-500/15 border border-emerald-400/50 px-4 py-3 text-center">
-              <p className="text-sm font-extrabold text-emerald-300 flex items-center justify-center gap-2">
-                <CheckCircle2 className="w-4 h-4" />
-                Locked Option {myAnswer?.selected_option}!
+          {room.status === "ACTIVE" && !isPhoneFrozen && remainingMs > 0 && (
+            <div
+              className={`rounded-xl border px-4 py-2.5 text-center ${
+                selectedOption
+                  ? "bg-emerald-500/15 border-emerald-400/50 text-emerald-200"
+                  : "bg-kbc-deep/70 border-indigo-500/30 text-slate-300"
+              }`}
+            >
+              {savingOption ? (
+                <p className="text-xs font-semibold text-amber-300">
+                  Saving Option {savingOption}...
+                </p>
+              ) : selectedOption ? (
+                <p className="text-xs font-bold flex items-center justify-center gap-1.5">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span>
+                    Saved Option {selectedOption} — you can change until the timer ends!
+                  </span>
+                </p>
+              ) : (
+                <p className="text-xs">
+                  Tap an option — your last selected choice when time ends is recorded.
+                </p>
+              )}
+            </div>
+          )}
+
+          {room.status === "ACTIVE" && !isPhoneFrozen && remainingMs <= 0 && (
+            <div className="rounded-xl bg-amber-500/15 border border-amber-400/50 px-4 py-3 text-center">
+              <p className="text-sm font-extrabold text-amber-300">
+                {selectedOption
+                  ? `Time's Up! Recorded Option ${selectedOption}`
+                  : "Time's Up! No option selected (-10 pts)"}
               </p>
               <p className="text-xs text-slate-300 mt-0.5">
                 Waiting for Host to reveal the answer...
@@ -759,41 +888,55 @@ export default function PlayRoomPage() {
               className={`rounded-xl border px-4 py-3 text-center ${
                 myAnswer?.is_correct
                   ? "bg-emerald-500/20 border-emerald-400 text-emerald-200"
-                  : "bg-amber-500/15 border-amber-400/60 text-amber-200"
+                  : !myAnswer?.selected_option
+                  ? "bg-amber-500/15 border-amber-400/60 text-amber-200"
+                  : "bg-rose-500/20 border-rose-400/60 text-rose-200"
               }`}
             >
               {myAnswer?.is_correct ? (
                 <p className="text-base font-black">
                   CORRECT! +{myAnswer.points_awarded} pts
                 </p>
+              ) : !myAnswer?.selected_option ? (
+                <p className="text-sm font-extrabold">
+                  NO ANSWER — {myAnswer?.points_awarded ?? -10} pts
+                </p>
               ) : (
                 <p className="text-sm font-extrabold">
-                  +0 pts — Wrong answer, but you STAY in the game!
+                  WRONG ANSWER —{" "}
+                  {myAnswer?.points_awarded ??
+                    -Math.round(currentQuestion.points * 0.2)}{" "}
+                  pts
                 </p>
               )}
               <p className="text-xs text-slate-300 mt-0.5">
-                Correct Option: <span className="font-bold text-white">{currentQuestion.correct_option}</span> • Waiting for next question...
+                Correct Option:{" "}
+                <span className="font-bold text-white">
+                  {currentQuestion.correct_option}
+                </span>{" "}
+                • Waiting for next question...
               </p>
             </div>
           )}
 
-          {/* Lifeline Bar */}
+          {/* Lifeline Bar (2 Lifelines Total: 50-50 & Phone a Friend) */}
           <div className="rounded-xl bg-kbc-card/90 border border-indigo-500/30 p-3 space-y-2">
             <div className="flex items-center justify-between text-[11px]">
               <span className="font-bold uppercase tracking-wider text-amber-300">
                 Lifelines
               </span>
               <span className="text-slate-300 font-mono">
-                {myTeam.lifelines_used_this_q}/{MAX_LIFELINES_PER_QUESTION} used this question
+                {lifelinesUsedWave}/{MAX_LIFELINES_PER_QUESTION} used this wave
               </span>
             </div>
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
                 suppressHydrationWarning
                 disabled={
                   busy ||
-                  hasLocked ||
+                  isPhoneFrozen ||
+                  remainingMs <= 0 ||
                   room.status !== "ACTIVE" ||
                   !canUseLifeline(myTeam, "5050").allowed
                 }
@@ -809,7 +952,8 @@ export default function PlayRoomPage() {
                 suppressHydrationWarning
                 disabled={
                   busy ||
-                  hasLocked ||
+                  isPhoneFrozen ||
+                  remainingMs <= 0 ||
                   room.status !== "ACTIVE" ||
                   !canUseLifeline(myTeam, "PHONE").allowed
                 }
@@ -819,95 +963,10 @@ export default function PlayRoomPage() {
                 <PhoneCall className="w-4 h-4 text-cyan-400" />
                 Phone Friend
               </button>
-
-              <button
-                type="button"
-                suppressHydrationWarning
-                disabled={
-                  busy ||
-                  hasLocked ||
-                  room.status !== "ACTIVE" ||
-                  !canUseLifeline(myTeam, "AI").allowed
-                }
-                onClick={() => handleUseLifeline("AI")}
-                className="rounded-lg border border-indigo-400/40 bg-kbc-navy/80 disabled:opacity-35 px-2 py-2.5 flex flex-col items-center gap-1 text-[11px] font-bold text-slate-100 hover:border-purple-400 transition"
-              >
-                <Bot className="w-4 h-4 text-purple-400" />
-                Ask AI
-              </button>
             </div>
-            {myTeam.active_lifeline === "ASK_AI" && (
-              <p className="text-[11px] text-purple-300 text-center font-semibold">
-                🤖 Ask AI active — Volunteer notified to monitor separate AI phone.
-              </p>
-            )}
           </div>
         </div>
       ) : null}
-
-      {/* PHONE-A-FRIEND TWO-STEP HANDSHAKE OVERLAY */}
-      {(myTeam.active_lifeline === "PHONE_WAITING" ||
-        myTeam.active_lifeline === "PHONE_CALLING") && (
-        <div className="fixed inset-0 z-50 bg-kbc-navy/95 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="w-full max-w-sm rounded-2xl bg-kbc-card kbc-gold-border p-6 text-center space-y-4">
-            <PhoneCall className="w-12 h-12 text-cyan-400 mx-auto animate-bounce" />
-            {myTeam.active_lifeline === "PHONE_WAITING" ? (
-              <>
-                <h2 className="text-xl font-black text-white">Timer Frozen!</h2>
-                <p className="text-xs text-amber-300 font-semibold">
-                  Your question timer is paused at {remainingSeconds}s.
-                </p>
-                <p className="text-xs text-slate-300">
-                  Waiting for Volunteer to verify phone &amp; start 60s call...
-                </p>
-                <form onSubmit={handleStartCallWithPin} className="space-y-3 pt-2">
-                  <input
-                    type="password"
-                    inputMode="numeric"
-                    maxLength={4}
-                    value={volunteerPinInput}
-                    onChange={(e) => setVolunteerPinInput(e.target.value)}
-                    placeholder="4-Digit Volunteer PIN"
-                    suppressHydrationWarning
-                    className="w-full rounded-xl bg-kbc-navy border border-cyan-400/50 px-4 py-3 text-center text-xl font-mono tracking-[0.4em] text-white"
-                  />
-                  {phoneError && (
-                    <p className="text-xs text-rose-400 font-semibold">{phoneError}</p>
-                  )}
-                  <button
-                    type="submit"
-                    disabled={busy || volunteerPinInput.length < 4}
-                    suppressHydrationWarning
-                    className="w-full rounded-xl bg-cyan-400 hover:bg-cyan-300 disabled:opacity-40 text-kbc-navy font-black py-3 text-sm"
-                  >
-                    Volunteer: Start 60s Call Timer
-                  </button>
-                </form>
-              </>
-            ) : (
-              <>
-                <h2 className="text-xl font-black text-cyan-300">60s Call In Progress</h2>
-                <div className="text-6xl font-mono font-black text-amber-400">
-                  {callRemainingSec}s
-                </div>
-                <p className="text-xs text-slate-300">
-                  Your question timer ({remainingSeconds}s left) will resume automatically when
-                  this call ends.
-                </p>
-                <button
-                  type="button"
-                  disabled={busy}
-                  suppressHydrationWarning
-                  onClick={handleEndCallEarly}
-                  className="w-full rounded-xl bg-amber-400 hover:bg-amber-300 text-kbc-navy font-extrabold py-3 text-sm"
-                >
-                  End Call Early &amp; Resume Timer
-                </button>
-              </>
-            )}
-          </div>
-        </div>
-      )}
     </main>
   );
 }

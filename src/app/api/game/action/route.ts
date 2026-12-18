@@ -4,14 +4,15 @@ import {
   canUseLifeline,
   computeGlobalRemainingMs,
   computeTeamRemainingMs,
-  evaluateAnswer,
   generateRoomCode,
   generateVolunteerPin,
   NETWORK_GRACE_MS,
   QUESTION_DURATION_MS,
 } from "@/lib/game-engine/rules";
 import type { GameRoom, OptionLetter, Question, Team } from "@/lib/types";
+
 export const dynamic = "force-dynamic";
+
 export async function GET() {
   return NextResponse.json({ serverTime: new Date().toISOString() });
 }
@@ -20,6 +21,8 @@ function verifyHostPin(pin?: string): boolean {
   const expected = process.env.NEXT_PUBLIC_HOST_PIN || "2026";
   return pin === expected;
 }
+
+const VALID_OPTIONS: OptionLetter[] = ["A", "B", "C", "D"];
 
 export async function POST(req: NextRequest) {
   try {
@@ -295,7 +298,7 @@ export async function POST(req: NextRequest) {
       }
 
       // -----------------------------------------------------------------------
-      // PARTICIPANT: Lock Answer (Server-Timestamp Validated)
+      // PARTICIPANT: Save / Update Selected Option (Last Selection Wins)
       // -----------------------------------------------------------------------
       case "LOCK_ANSWER": {
         const { roomId, teamId, questionId, selectedOption } = body as {
@@ -304,6 +307,10 @@ export async function POST(req: NextRequest) {
           questionId: string;
           selectedOption: OptionLetter;
         };
+
+        if (!VALID_OPTIONS.includes(selectedOption)) {
+          return NextResponse.json({ error: "Invalid option selected." }, { status: 400 });
+        }
 
         const [{ data: room }, { data: team }] = await Promise.all([
           supabase.from("game_rooms").select("*").eq("id", roomId).single<GameRoom>(),
@@ -316,23 +323,11 @@ export async function POST(req: NextRequest) {
         if (room.status !== "ACTIVE") {
           return NextResponse.json({ error: "Question is not currently active." }, { status: 400 });
         }
-        if (team.is_eliminated) {
-          return NextResponse.json({ error: "Your team has been eliminated." }, { status: 403 });
-        }
 
         const remaining = computeTeamRemainingMs(room, team, nowMs);
         if (remaining + NETWORK_GRACE_MS <= 0) {
-          // Expired — auto-eliminate
-          await supabase
-            .from("teams")
-            .update({
-              is_eliminated: true,
-              eliminated_reason: "Timed out without locking an answer",
-              active_lifeline: null,
-            })
-            .eq("id", teamId);
           return NextResponse.json(
-            { error: "Time expired! Team eliminated.", eliminated: true },
+            { error: "Time expired! Your last selected option is final.", timeExpired: true },
             { status: 400 }
           );
         }
@@ -343,10 +338,6 @@ export async function POST(req: NextRequest) {
           .eq("team_id", teamId)
           .eq("question_id", questionId)
           .maybeSingle();
-
-        if (existingAnswer?.locked_at) {
-          return NextResponse.json({ answer: existingAnswer, serverTime: nowIso });
-        }
 
         const { data: saved, error } = await supabase
           .from("team_answers")
@@ -365,95 +356,33 @@ export async function POST(req: NextRequest) {
           .single();
 
         if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-
-        // Clear any active lifeline badge once locked
-        if (team.active_lifeline) {
-          await supabase
-            .from("teams")
-            .update({ active_lifeline: null, call_started_at: null })
-            .eq("id", teamId);
-        }
-
         return NextResponse.json({ answer: saved, serverTime: nowIso });
       }
 
       // -----------------------------------------------------------------------
-      // PARTICIPANT: Auto-Lock Empty & Eliminate on 30s Timeout
+      // PARTICIPANT: Timeout (No Elimination — Keep Last Selected Option)
       // -----------------------------------------------------------------------
       case "TIMEOUT_ELIMINATE": {
-        const { roomId, teamId, questionId } = body as {
-          roomId: string;
-          teamId: string;
-          questionId: string;
-        };
-
-        const [{ data: room }, { data: team }, { data: existingAnswer }] = await Promise.all([
-          supabase.from("game_rooms").select("*").eq("id", roomId).single<GameRoom>(),
-          supabase.from("teams").select("*").eq("id", teamId).single<Team>(),
-          supabase
-            .from("team_answers")
-            .select("*")
-            .eq("team_id", teamId)
-            .eq("question_id", questionId)
-            .maybeSingle(),
-        ]);
-
-        if (!room || !team || room.status !== "ACTIVE" || team.is_eliminated) {
-          return NextResponse.json({ ok: true, serverTime: nowIso });
-        }
-        if (existingAnswer?.locked_at && existingAnswer.selected_option) {
-          return NextResponse.json({ ok: true, alreadyLocked: true, serverTime: nowIso });
-        }
-        if (
-          team.active_lifeline === "PHONE_WAITING" ||
-          team.active_lifeline === "PHONE_CALLING"
-        ) {
-          return NextResponse.json({ ok: true, frozen: true, serverTime: nowIso });
-        }
-
-        const remaining = computeTeamRemainingMs(room, team, nowMs);
-        if (remaining > 1000) {
-          return NextResponse.json({ ok: false, remainingMs: remaining, serverTime: nowIso });
-        }
-
-        await supabase.from("team_answers").upsert(
-          {
-            room_id: roomId,
-            team_id: teamId,
-            question_id: questionId,
-            selected_option: null,
-            is_correct: false,
-            points_awarded: 0,
-            hidden_options: existingAnswer?.hidden_options ?? [],
-            locked_at: nowIso,
-          },
-          { onConflict: "team_id,question_id" }
-        );
-
-        const { data: updatedTeam } = await supabase
-          .from("teams")
-          .update({
-            is_eliminated: true,
-            eliminated_reason: "Timed out without locking an answer",
-            active_lifeline: null,
-          })
-          .eq("id", teamId)
-          .select()
-          .single();
-
-        return NextResponse.json({ team: updatedTeam, eliminated: true, serverTime: nowIso });
+        return NextResponse.json({ ok: true, eliminated: false, serverTime: nowIso });
       }
 
       // -----------------------------------------------------------------------
-      // PARTICIPANT: Use Lifeline (50-50, Phone a Friend, Ask AI)
+      // PARTICIPANT: Use Lifeline (50-50 and Phone a Friend only)
       // -----------------------------------------------------------------------
       case "USE_LIFELINE": {
         const { roomId, teamId, questionId, lifeline } = body as {
           roomId: string;
           teamId: string;
           questionId: string;
-          lifeline: "5050" | "PHONE" | "AI";
+          lifeline: string;
         };
+
+        if (lifeline !== "5050" && lifeline !== "PHONE") {
+          return NextResponse.json(
+            { error: "Only 50:50 and Phone a Friend lifelines are available." },
+            { status: 400 }
+          );
+        }
 
         const [{ data: room }, { data: team }, { data: question }] = await Promise.all([
           supabase.from("game_rooms").select("*").eq("id", roomId).single<GameRoom>(),
@@ -465,7 +394,10 @@ export async function POST(req: NextRequest) {
           return NextResponse.json({ error: "Invalid room, team, or question" }, { status: 404 });
         }
         if (room.status !== "ACTIVE") {
-          return NextResponse.json({ error: "Lifelines can only be used during an active question." }, { status: 400 });
+          return NextResponse.json(
+            { error: "Lifelines can only be used during an active question." },
+            { status: 400 }
+          );
         }
 
         const check = canUseLifeline(team, lifeline);
@@ -474,15 +406,17 @@ export async function POST(req: NextRequest) {
         }
 
         if (lifeline === "5050") {
-          const hiddenOptions = question.elimination_pair.filter(
-            (opt) => opt !== question.correct_option
-          ).slice(0, 2);
+          const hiddenOptions = question.elimination_pair
+            .filter((opt) => opt !== question.correct_option)
+            .slice(0, 2);
 
           await supabase.from("team_answers").upsert(
             {
               room_id: roomId,
               team_id: teamId,
               question_id: questionId,
+              selected_option: null,
+              locked_at: null,
               hidden_options: hiddenOptions,
             },
             { onConflict: "team_id,question_id" }
@@ -517,22 +451,6 @@ export async function POST(req: NextRequest) {
               personal_remaining_ms: Math.max(1000, remaining),
               personal_timer_resumed_at: null,
               call_started_at: null,
-            })
-            .eq("id", teamId)
-            .select()
-            .single();
-
-          if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-          return NextResponse.json({ team: updatedTeam, serverTime: nowIso });
-        }
-
-        if (lifeline === "AI") {
-          const { data: updatedTeam, error } = await supabase
-            .from("teams")
-            .update({
-              used_ai: true,
-              lifelines_used_this_q: team.lifelines_used_this_q + 1,
-              active_lifeline: "ASK_AI",
             })
             .eq("id", teamId)
             .select()
@@ -597,6 +515,13 @@ export async function POST(req: NextRequest) {
 
         if (!team) return NextResponse.json({ error: "Team not found" }, { status: 404 });
 
+        if (
+          team.active_lifeline !== "PHONE_WAITING" &&
+          team.active_lifeline !== "PHONE_CALLING"
+        ) {
+          return NextResponse.json({ team, alreadyEnded: true, serverTime: nowIso });
+        }
+
         const { data: updatedTeam, error } = await supabase
           .from("teams")
           .update({
@@ -613,7 +538,7 @@ export async function POST(req: NextRequest) {
       }
 
       // -----------------------------------------------------------------------
-      // PARTICIPANT: Report Anti-Cheat Tab Switch
+      // PARTICIPANT: Anti-Cheat Tab Switch (1st = warning, 2nd+ = -200 penalty)
       // -----------------------------------------------------------------------
       case "TAB_WARNING": {
         const { teamId } = body as { teamId: string };
@@ -621,11 +546,30 @@ export async function POST(req: NextRequest) {
           t_id: teamId,
         });
         if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-        return NextResponse.json({ tab_warnings: data, serverTime: nowIso });
+
+        const warnings = Number(data ?? 0);
+        let penaltyApplied = 0;
+
+        if (warnings >= 2) {
+          penaltyApplied = -200;
+          const { error: scoreErr } = await supabase.rpc("increment_team_score", {
+            t_id: teamId,
+            pts: penaltyApplied,
+          });
+          if (scoreErr) {
+            return NextResponse.json({ error: scoreErr.message }, { status: 500 });
+          }
+        }
+
+        return NextResponse.json({
+          tab_warnings: warnings,
+          penalty_applied: penaltyApplied,
+          serverTime: nowIso,
+        });
       }
 
       // -----------------------------------------------------------------------
-      // HOST: Reveal Answer & Atomically Tally Scores
+      // HOST: Reveal Answer & Atomically Tally Scores (Negative Marking, No Elimination)
       // -----------------------------------------------------------------------
       case "REVEAL_ANSWER": {
         if (!verifyHostPin(body.hostPin)) {
@@ -667,14 +611,24 @@ export async function POST(req: NextRequest) {
         const answerMap = new Map((answers ?? []).map((a) => [a.team_id, a]));
 
         for (const team of (teams ?? []) as Team[]) {
-          if (team.is_eliminated) continue;
           const ans = answerMap.get(team.id);
           const selected = (ans?.selected_option ?? null) as OptionLetter | null;
-          const result = evaluateAnswer(
-            selected,
-            currentQuestion.correct_option,
-            currentQuestion.points
-          );
+
+          let isCorrect = false;
+          let pointsAwarded = 0;
+
+          if (selected === null) {
+            // No answer: flat -10 penalty
+            isCorrect = false;
+            pointsAwarded = -10;
+          } else if (selected === currentQuestion.correct_option) {
+            isCorrect = true;
+            pointsAwarded = currentQuestion.points;
+          } else {
+            // Wrong answer: -20% of question points (50->-10, 100->-20, 150->-30, 200->-40)
+            isCorrect = false;
+            pointsAwarded = -Math.round(currentQuestion.points * 0.2);
+          }
 
           await supabase.from("team_answers").upsert(
             {
@@ -682,32 +636,22 @@ export async function POST(req: NextRequest) {
               team_id: team.id,
               question_id: currentQuestion.id,
               selected_option: selected,
-              is_correct: result.isCorrect,
-              points_awarded: result.pointsAwarded,
+              is_correct: isCorrect,
+              points_awarded: pointsAwarded,
               hidden_options: ans?.hidden_options ?? [],
               locked_at: ans?.locked_at ?? nowIso,
             },
             { onConflict: "team_id,question_id" }
           );
 
-          if (result.pointsAwarded > 0) {
+          if (pointsAwarded !== 0) {
             await supabase.rpc("increment_team_score", {
               t_id: team.id,
-              pts: result.pointsAwarded,
+              pts: pointsAwarded,
             });
           }
 
-          if (result.shouldEliminate) {
-            await supabase
-              .from("teams")
-              .update({
-                is_eliminated: true,
-                eliminated_reason: "Timed out without locking an answer",
-                active_lifeline: null,
-                call_started_at: null,
-              })
-              .eq("id", team.id);
-          } else if (team.active_lifeline) {
+          if (team.active_lifeline) {
             await supabase
               .from("teams")
               .update({ active_lifeline: null, call_started_at: null })
