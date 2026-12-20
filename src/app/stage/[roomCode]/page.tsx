@@ -15,6 +15,7 @@ import { supabase } from "@/lib/supabase";
 import { MathText } from "@/components/math/MathText";
 import {
   computeGlobalRemainingMs,
+  getTotalScore,
   QUESTION_DURATION_MS,
   sortLeaderboard,
 } from "@/lib/game-engine/rules";
@@ -341,6 +342,7 @@ export default function StageProjectorPage() {
               {rankedTeams.map((team, idx) => {
                 const rank = idx + 1;
                 const isTop = rank === 1;
+                const totalScore = getTotalScore(team);
                 const curAns = currentAnswersByTeam.get(team.id);
 
                 // Highlight lifelines used THIS round; disable/strike only from NEXT round on
@@ -429,12 +431,12 @@ export default function StageProjectorPage() {
                     <div className="text-right shrink-0">
                       <p
                         className={`text-2xl font-black leading-none ${
-                          team.score < 0 ? "text-rose-300" : "text-amber-300"
+                          totalScore < 0 ? "text-rose-300" : "text-amber-300"
                         }`}
                       >
-                        {team.score}
+                        {totalScore}
                       </p>
-                      <p className="text-[11px] text-slate-400 mt-1">
+                      <p className="text-[11px] text-white font-semibold mt-1">
                         {team.starting_score}{" "}
                         <span
                           className={`font-bold ${

@@ -28,6 +28,7 @@ import { supabase } from "@/lib/supabase";
 import { MathText } from "@/components/math/MathText";
 import {
   computeGlobalRemainingMs,
+  getTotalScore,
   QUESTION_DURATION_MS,
   sortLeaderboard,
 } from "@/lib/game-engine/rules";
@@ -854,15 +855,12 @@ export default function HostDashboardPage() {
                         : "hover:bg-kbc-deep/50"
                     }`}
                   >
-                    <td className="px-4 py-3 font-bold text-white">
-                      <div>{team.team_name}</div>
-                      <span
-                        className={`text-[10px] font-semibold ${
-                          team.is_claimed ? "text-emerald-400" : "text-slate-500"
-                        }`}
-                      >
-                        {team.is_claimed ? "● Connected" : "○ Waiting"}
-                      </span>
+                    <td
+                      className={`px-3 py-3 font-mono font-black text-sm ${
+                        getTotalScore(team) < 0 ? "text-rose-300" : "text-amber-300"
+                      }`}
+                    >
+                      {getTotalScore(team)}
                     </td>
                     <td className="px-3 py-3 font-mono text-slate-300">{team.starting_score}</td>
                     <td
@@ -1056,7 +1054,7 @@ export default function HostDashboardPage() {
                 </p>
                 <h3 className="text-lg font-black text-white">{scoreModal.team.team_name}</h3>
                 <p className="text-xs text-amber-300">
-                  Current Total: {scoreModal.team.score} pts
+                  Current Total: {getTotalScore(scoreModal.team)} pts
                 </p>
               </div>
               <button
@@ -1109,8 +1107,8 @@ export default function HostDashboardPage() {
               <p className="text-center text-xs text-slate-300">
                 New Total:{" "}
                 <strong className="text-amber-300 font-mono">
-                  {scoreModal.team.score + scoreModal.sign * parsedModalMag} pts
-                </strong>{" "}
+                  {getTotalScore(scoreModal.team) + scoreModal.sign * parsedModalMag} pts
+                </strong>
                 ({scoreModal.sign > 0 ? `+${parsedModalMag}` : `-${parsedModalMag}`})
               </p>
             )}

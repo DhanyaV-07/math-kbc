@@ -116,10 +116,15 @@ export function evaluateAnswer(
     shouldEliminate: false,
   };
 }
+export function getTotalScore(
+  team: Pick<Team, "starting_score" | "kbc_score">
+): number {
+  return (Number(team.starting_score) || 0) + (Number(team.kbc_score) || 0);
+}
 
 /**
  * Sorts teams for the live leaderboard:
- * 1. Highest total score (starting_score + kbc_score)
+ * 1. Highest cumulative total (starting_score + kbc_score)
  * 2. Earlier lock time or alphabetical tie-breaker
  */
 export function sortLeaderboard(
@@ -127,7 +132,7 @@ export function sortLeaderboard(
   answersByTeam?: Map<string, TeamAnswer>
 ): Team[] {
   return [...teams].sort((a, b) => {
-    const scoreDiff = b.score - a.score;
+    const scoreDiff = getTotalScore(b) - getTotalScore(a);
     if (scoreDiff !== 0) return scoreDiff;
     if (answersByTeam) {
       const lockA = answersByTeam.get(a.id)?.locked_at;

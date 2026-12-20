@@ -18,6 +18,7 @@ import { MathText } from "@/components/math/MathText";
 import {
   canUseLifeline,
   computePhoneCallRemainingMs,
+  getTotalScore,
   MAX_LIFELINES_PER_QUESTION,
   QUESTION_DURATION_MS,
 } from "@/lib/game-engine/rules";
@@ -633,7 +634,7 @@ export default function PlayRoomPage() {
             Total Score
           </p>
           <p className="text-lg font-black text-amber-400 leading-tight">
-            {myTeam.score}{" "}
+            {getTotalScore(myTeam)}{" "}
             <span className="text-[11px] font-semibold text-slate-300">pts</span>
           </p>
         </div>
@@ -710,7 +711,7 @@ export default function PlayRoomPage() {
           <p className="text-sm text-slate-200">{myTeam.team_name}</p>
           <div className="rounded-xl bg-kbc-navy/80 border border-amber-400/50 px-6 py-4">
             <p className="text-xs text-slate-400 uppercase">Final Total</p>
-            <p className="text-4xl font-black text-amber-400">{myTeam.score} pts</p>
+            <p className="text-4xl font-black text-amber-400">{getTotalScore(myTeam)} pts</p>
             <p className="text-xs text-slate-400 mt-1">
               Starting: {myTeam.starting_score} • KBC:{" "}
               {myTeam.kbc_score >= 0 ? `+${myTeam.kbc_score}` : myTeam.kbc_score}
