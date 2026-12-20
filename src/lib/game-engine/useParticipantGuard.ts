@@ -14,6 +14,9 @@ interface UseParticipantGuardParams {
   onTabWarning: () => void;
 }
 
+// Grace window to absorb transient OS flickers and reload/Desktop-site teardowns
+const MIN_HIDDEN_MS = 400;
+
 export function useParticipantGuard({
   room,
   team,
@@ -25,8 +28,17 @@ export function useParticipantGuard({
 }: UseParticipantGuardParams) {
   const [remainingMs, setRemainingMs] = useState<number>(30_000);
   const [showTabWarningBanner, setShowTabWarningBanner] = useState(false);
+
   const timeoutFiredForQ = useRef<string | null>(null);
   const lastWarningAt = useRef<number>(0);
+  const isUnloadingRef = useRef<boolean>(false);
+  const hiddenAtRef = useRef<number | null>(null);
+  const pendingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const onTabWarningRef = useRef(onTabWarning);
+
+  useEffect(() => {
+    onTabWarningRef.current = onTabWarning;
+  }, [onTabWarning]);
 
   // Reset timeout trigger when question changes
   useEffect(() => {
@@ -66,38 +78,92 @@ export function useParticipantGuard({
     return () => clearInterval(interval);
   }, [room, team, questionId, hasLocked, clockOffsetMs, onTimeoutEliminate]);
 
-  // Anti-cheat: tab switch / minimize / window blur detection while question is ACTIVE
+  // Anti-cheat: detect real tab/app hides only (ignores blur, menus, reloads & Desktop mode)
+  const isGuardActive =
+    room?.status === "ACTIVE" && Boolean(team?.id) && !team?.is_eliminated && !hasLocked;
+
   useEffect(() => {
-    if (!room || !team || room.status !== "ACTIVE" || team.is_eliminated || hasLocked) {
+    if (!isGuardActive) {
+      if (pendingTimerRef.current !== null) {
+        clearTimeout(pendingTimerRef.current);
+        pendingTimerRef.current = null;
+      }
+      hiddenAtRef.current = null;
       return;
     }
 
+    isUnloadingRef.current = false;
+
+    const clearPending = () => {
+      if (pendingTimerRef.current !== null) {
+        clearTimeout(pendingTimerRef.current);
+        pendingTimerRef.current = null;
+      }
+    };
+
     const reportSwitch = () => {
+      if (isUnloadingRef.current) return;
       const now = Date.now();
-      // Debounce rapid blur + visibilitychange pairs (1.5s)
+      // Debounce rapid duplicate triggers (1.5s)
       if (now - lastWarningAt.current < 1500) return;
       lastWarningAt.current = now;
       setShowTabWarningBanner(true);
-      onTabWarning();
+      onTabWarningRef.current();
+    };
+
+    const handleUnload = () => {
+      isUnloadingRef.current = true;
+      hiddenAtRef.current = null;
+      clearPending();
+    };
+
+    const handlePageShow = () => {
+      isUnloadingRef.current = false;
     };
 
     const handleVisibility = () => {
       if (document.visibilityState === "hidden") {
-        reportSwitch();
+        if (isUnloadingRef.current) return;
+        if (hiddenAtRef.current === null) {
+          hiddenAtRef.current = Date.now();
+        }
+        clearPending();
+        pendingTimerRef.current = setTimeout(() => {
+          pendingTimerRef.current = null;
+          if (!isUnloadingRef.current && hiddenAtRef.current !== null) {
+            hiddenAtRef.current = null;
+            reportSwitch();
+          }
+        }, MIN_HIDDEN_MS);
+        return;
+      }
+
+      // Page returned to foreground
+      clearPending();
+      if (hiddenAtRef.current !== null) {
+        const hiddenForMs = Date.now() - hiddenAtRef.current;
+        hiddenAtRef.current = null;
+        // Fallback if mobile browser throttled setTimeout while backgrounded
+        if (!isUnloadingRef.current && hiddenForMs >= MIN_HIDDEN_MS) {
+          reportSwitch();
+        }
       }
     };
 
-    const handleBlur = () => {
-      reportSwitch();
-    };
-
     document.addEventListener("visibilitychange", handleVisibility);
-    window.addEventListener("blur", handleBlur);
+    window.addEventListener("beforeunload", handleUnload);
+    window.addEventListener("pagehide", handleUnload);
+    window.addEventListener("pageshow", handlePageShow);
+
     return () => {
+      clearPending();
+      hiddenAtRef.current = null;
       document.removeEventListener("visibilitychange", handleVisibility);
-      window.removeEventListener("blur", handleBlur);
+      window.removeEventListener("beforeunload", handleUnload);
+      window.removeEventListener("pagehide", handleUnload);
+      window.removeEventListener("pageshow", handlePageShow);
     };
-  }, [room, team, hasLocked, onTabWarning]);
+  }, [isGuardActive]);
 
   return {
     remainingMs,

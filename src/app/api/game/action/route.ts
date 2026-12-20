@@ -22,6 +22,10 @@ function verifyHostPin(pin?: string): boolean {
   return pin === expected;
 }
 
+function normalizeTeamName(name: string): string {
+  return name.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
 const VALID_OPTIONS: OptionLetter[] = ["A", "B", "C", "D"];
 
 export async function POST(req: NextRequest) {
@@ -75,7 +79,7 @@ export async function POST(req: NextRequest) {
       }
 
       // -----------------------------------------------------------------------
-      // HOST: Add / Bulk Import / Update / Delete Teams in Roster
+      // HOST: Add / Bulk Import Teams (Duplicate-Safe, Case-Insensitive)
       // -----------------------------------------------------------------------
       case "ADD_TEAMS": {
         if (!verifyHostPin(body.hostPin)) {
@@ -89,19 +93,88 @@ export async function POST(req: NextRequest) {
           return NextResponse.json({ error: "roomId and teams are required" }, { status: 400 });
         }
 
-        const payload = teams.map((t) => ({
-          room_id: roomId,
-          team_name: t.team_name.trim(),
-          starting_score: Number.isFinite(t.starting_score) ? t.starting_score : 0,
-        }));
-
-        const { data, error } = await supabase
+        const { data: existingRows, error: exErr } = await supabase
           .from("teams")
-          .upsert(payload, { onConflict: "room_id,team_name" })
-          .select();
+          .select("team_name")
+          .eq("room_id", roomId);
 
-        if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-        return NextResponse.json({ teams: data, serverTime: nowIso });
+        if (exErr) return NextResponse.json({ error: exErr.message }, { status: 500 });
+
+        const existingKeys = new Set(
+          (existingRows ?? []).map((r) => normalizeTeamName(r.team_name))
+        );
+        const batchKeys = new Set<string>();
+        const toInsert: Array<{
+          room_id: string;
+          team_name: string;
+          starting_score: number;
+        }> = [];
+        const duplicates: string[] = [];
+
+        for (const t of teams) {
+          const cleanName = (t.team_name ?? "").trim().replace(/\s+/g, " ");
+          if (!cleanName) continue;
+          const key = normalizeTeamName(cleanName);
+          if (existingKeys.has(key) || batchKeys.has(key)) {
+            duplicates.push(cleanName);
+            continue;
+          }
+          batchKeys.add(key);
+          toInsert.push({
+            room_id: roomId,
+            team_name: cleanName,
+            starting_score: Number.isFinite(t.starting_score) ? t.starting_score : 0,
+          });
+        }
+
+        let inserted: Team[] = [];
+        if (toInsert.length > 0) {
+          const { data, error } = await supabase
+            .from("teams")
+            .insert(toInsert)
+            .select();
+          if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+          inserted = (data ?? []) as Team[];
+        }
+
+        return NextResponse.json({
+          teams: inserted,
+          addedCount: inserted.length,
+          duplicates,
+          serverTime: nowIso,
+        });
+      }
+
+      // -----------------------------------------------------------------------
+      // HOST: Atomic Dynamic Score Override (+ / -)
+      // -----------------------------------------------------------------------
+      case "ADJUST_SCORE": {
+        if (!verifyHostPin(body.hostPin)) {
+          return NextResponse.json({ error: "Invalid Host PIN" }, { status: 401 });
+        }
+        const { teamId, delta } = body as { teamId: string; delta: number };
+        const parsedDelta = Math.trunc(Number(delta));
+        if (!teamId || !Number.isFinite(parsedDelta) || parsedDelta === 0) {
+          return NextResponse.json(
+            { error: "Enter a valid non-zero integer adjustment." },
+            { status: 400 }
+          );
+        }
+
+        const { error: rpcErr } = await supabase.rpc("increment_team_score", {
+          t_id: teamId,
+          pts: parsedDelta,
+        });
+        if (rpcErr) return NextResponse.json({ error: rpcErr.message }, { status: 500 });
+
+        const { data: team, error: fetchErr } = await supabase
+          .from("teams")
+          .select("*")
+          .eq("id", teamId)
+          .single();
+        if (fetchErr) return NextResponse.json({ error: fetchErr.message }, { status: 500 });
+
+        return NextResponse.json({ team, serverTime: nowIso });
       }
 
       case "UPDATE_TEAM": {
@@ -142,37 +215,80 @@ export async function POST(req: NextRequest) {
       }
 
       // -----------------------------------------------------------------------
-      // PARTICIPANT: Claim Pre-Registered Team
+      // PARTICIPANT: Case-Insensitive Lookup for Own Team Only
+      // -----------------------------------------------------------------------
+      case "FIND_TEAM": {
+        const { roomId, teamName } = body as { roomId: string; teamName: string };
+        const cleaned = (teamName ?? "").trim().replace(/\s+/g, " ");
+        if (!roomId || !cleaned) {
+          return NextResponse.json(
+            { error: "Please enter your team name." },
+            { status: 400 }
+          );
+        }
+
+        const { data: roomTeams, error } = await supabase
+          .from("teams")
+          .select("id, room_id, team_name, starting_score, kbc_score, score, is_claimed")
+          .eq("room_id", roomId);
+
+        if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+
+        const targetKey = normalizeTeamName(cleaned);
+        const match = (roomTeams ?? []).find(
+          (t) => normalizeTeamName(t.team_name) === targetKey
+        );
+
+        if (!match) {
+          return NextResponse.json(
+            {
+              error: `No team named "${cleaned}" found in this room. Check spelling with your Host.`,
+            },
+            { status: 404 }
+          );
+        }
+
+        return NextResponse.json({ team: match, serverTime: nowIso });
+      }
+
+      // -----------------------------------------------------------------------
+      // PARTICIPANT: Atomically Claim Pre-Registered Team
       // -----------------------------------------------------------------------
       case "CLAIM_TEAM": {
-        const { teamId, forceReconnect } = body as {
-          teamId: string;
-          forceReconnect?: boolean;
-        };
+        const { teamId } = body as { teamId: string };
+        if (!teamId) {
+          return NextResponse.json({ error: "teamId is required" }, { status: 400 });
+        }
+
         const { data: team, error: fetchErr } = await supabase
           .from("teams")
-          .select("*")
+          .select("id, is_claimed")
           .eq("id", teamId)
           .single();
 
         if (fetchErr || !team) {
           return NextResponse.json({ error: "Team not found" }, { status: 404 });
         }
-        if (team.is_claimed && !forceReconnect) {
-          return NextResponse.json(
-            { error: "This team is already claimed on another device." },
-            { status: 409 }
-          );
-        }
 
         const { data: updated, error } = await supabase
           .from("teams")
           .update({ is_claimed: true })
           .eq("id", teamId)
+          .eq("is_claimed", false)
           .select()
-          .single();
+          .maybeSingle();
 
         if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+        if (!updated) {
+          return NextResponse.json(
+            {
+              error:
+                "This team is already claimed on another device. Ask the Host to click Unlock if you need to re-join.",
+            },
+            { status: 409 }
+          );
+        }
+
         return NextResponse.json({ team: updated, serverTime: nowIso });
       }
 
@@ -538,7 +654,7 @@ export async function POST(req: NextRequest) {
       }
 
       // -----------------------------------------------------------------------
-      // PARTICIPANT: Anti-Cheat Tab Switch (1st = warning, 2nd+ = -200 penalty)
+      // PARTICIPANT: Anti-Cheat Tab Switch (1st = warning, 2nd+ = -50 penalty)
       // -----------------------------------------------------------------------
       case "TAB_WARNING": {
         const { teamId } = body as { teamId: string };
@@ -551,7 +667,7 @@ export async function POST(req: NextRequest) {
         let penaltyApplied = 0;
 
         if (warnings >= 2) {
-          penaltyApplied = -200;
+          penaltyApplied = -50;
           const { error: scoreErr } = await supabase.rpc("increment_team_score", {
             t_id: teamId,
             pts: penaltyApplied,
@@ -618,14 +734,12 @@ export async function POST(req: NextRequest) {
           let pointsAwarded = 0;
 
           if (selected === null) {
-            // No answer: flat -10 penalty
             isCorrect = false;
             pointsAwarded = -10;
           } else if (selected === currentQuestion.correct_option) {
             isCorrect = true;
             pointsAwarded = currentQuestion.points;
           } else {
-            // Wrong answer: -20% of question points (50->-10, 100->-20, 150->-30, 200->-40)
             isCorrect = false;
             pointsAwarded = -Math.round(currentQuestion.points * 0.2);
           }

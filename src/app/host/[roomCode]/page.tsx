@@ -19,14 +19,15 @@ import {
   ShieldCheck,
   SkipForward,
   Trash2,
+  Unlock,
   UserPlus,
   Users,
+  X,
 } from "lucide-react";
 import { supabase } from "@/lib/supabase";
 import { MathText } from "@/components/math/MathText";
 import {
   computeGlobalRemainingMs,
-  parseBulkRoster,
   QUESTION_DURATION_MS,
   sortLeaderboard,
 } from "@/lib/game-engine/rules";
@@ -51,12 +52,17 @@ export default function HostDashboardPage() {
   const [remainingMs, setRemainingMs] = useState(QUESTION_DURATION_MS);
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [dupWarning, setDupWarning] = useState<string | null>(null);
 
   // Roster Manager State
   const [showRosterDrawer, setShowRosterDrawer] = useState(false);
   const [singleTeamName, setSingleTeamName] = useState("");
   const [singleStartScore, setSingleStartScore] = useState("0");
   const [bulkText, setBulkText] = useState("");
+
+  // Dynamic Score Override Modal State
+  const [scoreModal, setScoreModal] = useState<{ team: Team; sign: 1 | -1 } | null>(null);
+  const [scoreAmount, setScoreAmount] = useState("");
 
   // Check sessionStorage for previously entered Host PIN
   useEffect(() => {
@@ -155,7 +161,10 @@ export default function HostDashboardPage() {
         { event: "*", schema: "public", table: "teams", filter: `room_id=eq.${room.id}` },
         (payload) => {
           if (payload.eventType === "INSERT") {
-            setTeams((prev) => [...prev, payload.new as Team]);
+            const created = payload.new as Team;
+            setTeams((prev) =>
+              prev.some((t) => t.id === created.id) ? prev : [...prev, created]
+            );
           } else if (payload.eventType === "UPDATE") {
             const u = payload.new as Team;
             setTeams((prev) => prev.map((t) => (t.id === u.id ? u : t)));
@@ -222,6 +231,15 @@ export default function HostDashboardPage() {
     [teams, currentAnswerMap]
   );
 
+  const phoneActiveTeams = useMemo(
+    () =>
+      teams.filter(
+        (t) =>
+          t.active_lifeline === "PHONE_WAITING" || t.active_lifeline === "PHONE_CALLING"
+      ),
+    [teams]
+  );
+
   // Host PIN Gate
   const handlePinSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -276,25 +294,34 @@ export default function HostDashboardPage() {
     );
   }
 
-  // Roster Handlers
+  // Roster Handlers (with Duplicate Detection & Warning)
   const handleAddSingleTeam = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!singleTeamName.trim()) return;
+    const cleanName = singleTeamName.trim().replace(/\s+/g, " ");
+    if (!cleanName) return;
     setBusy(true);
+    setDupWarning(null);
     try {
-      await callAction({
+      const data = await callAction({
         action: "ADD_TEAMS",
         roomId: room.id,
         teams: [
           {
-            team_name: singleTeamName.trim(),
+            team_name: cleanName,
             starting_score: parseInt(singleStartScore, 10) || 0,
           },
         ],
       });
-      setSingleTeamName("");
-      setSingleStartScore("0");
-      flashMsg("Team added to roster.");
+      const dups: string[] = data.duplicates ?? [];
+      if (dups.length > 0) {
+        setDupWarning(
+          `Duplicate team not added: ${dups.join(", ")} already exists in this room.`
+        );
+      } else {
+        setSingleTeamName("");
+        setSingleStartScore("0");
+        flashMsg(`Added "${cleanName}" to roster.`);
+      }
     } catch (err) {
       flashMsg(err instanceof Error ? err.message : "Failed to add team");
     } finally {
@@ -303,20 +330,48 @@ export default function HostDashboardPage() {
   };
 
   const handleBulkImport = async () => {
-    const parsed = parseBulkRoster(bulkText);
+    const rawLines = bulkText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+    const parsed = rawLines
+      .map((line) => {
+        const parts = line.split(/[,\t|]/).map((p) => p.trim());
+        const name = parts[0];
+        if (!name) return null;
+        const parsedScore = parts[1] ? parseInt(parts[1], 10) : 0;
+        return {
+          team_name: name,
+          starting_score: Number.isFinite(parsedScore) ? parsedScore : 0,
+        };
+      })
+      .filter((x): x is { team_name: string; starting_score: number } => x !== null);
+
     if (parsed.length === 0) {
       flashMsg("Paste lines like: Team Alpha, 250");
       return;
     }
     setBusy(true);
+    setDupWarning(null);
     try {
-      await callAction({
+      const data = await callAction({
         action: "ADD_TEAMS",
         roomId: room.id,
         teams: parsed,
       });
-      setBulkText("");
-      flashMsg(`Imported ${parsed.length} teams!`);
+      const addedCount = Number(data.addedCount ?? 0);
+      const dups: string[] = data.duplicates ?? [];
+
+      if (dups.length > 0) {
+        setDupWarning(
+          `Skipped ${dups.length} duplicate team(s): ${dups.join(", ")}. Added ${addedCount} unique team(s).`
+        );
+      }
+      if (addedCount > 0) {
+        setBulkText("");
+        flashMsg(`Imported ${addedCount} unique team(s)!`);
+      }
     } catch (err) {
       flashMsg(err instanceof Error ? err.message : "Bulk import failed");
     } finally {
@@ -324,10 +379,15 @@ export default function HostDashboardPage() {
     }
   };
 
-  const handleUpdateTeam = async (teamId: string, updates: Record<string, unknown>) => {
+  const handleUpdateTeam = async (
+    teamId: string,
+    updates: Record<string, unknown>,
+    message?: string
+  ) => {
     setBusy(true);
     try {
       await callAction({ action: "UPDATE_TEAM", teamId, updates });
+      if (message) flashMsg(message);
     } catch (err) {
       flashMsg(err instanceof Error ? err.message : "Update failed");
     } finally {
@@ -346,6 +406,35 @@ export default function HostDashboardPage() {
     }
   };
 
+  // Dynamic Score Override Submit
+  const handleApplyScoreAdjustment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!scoreModal) return;
+    const mag = Math.abs(Math.trunc(Number(scoreAmount)));
+    if (!Number.isFinite(mag) || mag <= 0) {
+      flashMsg("Enter a positive whole number.");
+      return;
+    }
+    const delta = scoreModal.sign * mag;
+    setBusy(true);
+    try {
+      await callAction({
+        action: "ADJUST_SCORE",
+        teamId: scoreModal.team.id,
+        delta,
+      });
+      flashMsg(
+        `${scoreModal.team.team_name}: ${delta > 0 ? `+${delta}` : delta} pts applied.`
+      );
+      setScoreModal(null);
+      setScoreAmount("");
+    } catch (err) {
+      flashMsg(err instanceof Error ? err.message : "Score override failed");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   // Game Pacing Handlers
   const handleNextQuestion = async () => {
     setBusy(true);
@@ -354,6 +443,8 @@ export default function HostDashboardPage() {
       flashMsg(
         room.current_q_index === 0
           ? "Game Started! Question 1 pushed to all phones."
+          : questions.length > 0 && room.current_q_index >= questions.length
+          ? "Wave completed! Final standings are live."
           : "Next Question pushed!"
       );
     } catch (err) {
@@ -411,7 +502,9 @@ export default function HostDashboardPage() {
   };
 
   const remainingSec = Math.ceil(remainingMs / 1000);
+  const canReveal = room.status === "ACTIVE" && remainingMs <= 0 && !busy;
   const rosterVisible = room.status === "LOBBY" || showRosterDrawer;
+  const parsedModalMag = Math.abs(Math.trunc(Number(scoreAmount))) || 0;
 
   return (
     <main className="min-h-screen px-4 sm:px-6 py-5 max-w-7xl mx-auto space-y-5">
@@ -477,6 +570,22 @@ export default function HostDashboardPage() {
         </div>
       )}
 
+      {dupWarning && (
+        <div className="rounded-xl bg-rose-600/25 border border-rose-400 px-4 py-3 text-xs font-bold text-rose-100 flex items-start justify-between gap-3">
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 text-rose-300 shrink-0 mt-0.5" />
+            <span>{dupWarning}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDupWarning(null)}
+            className="text-rose-200 hover:text-white shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       {/* PRE-GAME ROSTER SETUP & QR CODE */}
       {rosterVisible && (
         <section className="rounded-2xl bg-kbc-card/90 border border-indigo-500/40 p-5 grid grid-cols-1 lg:grid-cols-12 gap-5">
@@ -535,8 +644,8 @@ export default function HostDashboardPage() {
               </div>
             </form>
             <p className="text-[11px] text-slate-400">
-              Teams select their name from this list on their phones. Carry-over points are
-              automatically added to their live Math KBC score.
+              Duplicates (any case) are automatically blocked and warned. Teams enter their
+              team name on their phone to claim only their own team.
             </p>
           </div>
 
@@ -579,20 +688,31 @@ export default function HostDashboardPage() {
           </div>
 
           <div className="grid grid-cols-1 gap-2.5">
-            <button
-              type="button"
-              disabled={busy || room.status === "ACTIVE" || room.status === "PAUSED"}
-              suppressHydrationWarning
-              onClick={handleNextQuestion}
-              className="w-full rounded-xl bg-gradient-to-r from-amber-400 to-amber-500 disabled:opacity-35 text-kbc-navy font-black py-3.5 text-sm flex items-center justify-center gap-2 shadow-lg"
-            >
-              <SkipForward className="w-5 h-5" />
-              {room.current_q_index === 0
-                ? "Start Game (Push Q1)"
-                : room.current_q_index >= questions.length
-                ? "Finish Wave & Show Final Standings"
-                : `Push Question ${room.current_q_index + 1}`}
-            </button>
+            {room.status !== "COMPLETED" ? (
+              <button
+                type="button"
+                disabled={
+                  busy ||
+                  room.status === "ACTIVE" ||
+                  room.status === "PAUSED" ||
+                  questions.length === 0
+                }
+                suppressHydrationWarning
+                onClick={handleNextQuestion}
+                className="w-full rounded-xl bg-gradient-to-r from-amber-400 to-amber-500 disabled:opacity-35 text-kbc-navy font-black py-3.5 text-sm flex items-center justify-center gap-2 shadow-lg"
+              >
+                <SkipForward className="w-5 h-5" />
+                {room.current_q_index === 0
+                  ? "Start Game (Push Q1)"
+                  : questions.length > 0 && room.current_q_index >= questions.length
+                  ? "Finish Wave & Show Final Standings"
+                  : `Push Question ${room.current_q_index + 1}`}
+              </button>
+            ) : (
+              <div className="w-full rounded-xl bg-emerald-500/15 border border-emerald-400/50 py-3 px-4 text-center text-xs font-black text-emerald-200 uppercase tracking-wider">
+                Wave Completed — Final Standings Live
+              </div>
+            )}
 
             <div className="grid grid-cols-2 gap-2.5">
               <button
@@ -615,14 +735,24 @@ export default function HostDashboardPage() {
 
               <button
                 type="button"
-                disabled={busy || (room.status !== "ACTIVE" && room.status !== "PAUSED")}
+                disabled={!canReveal}
                 suppressHydrationWarning
                 onClick={handleRevealAnswer}
                 className="rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-35 text-kbc-navy py-3 text-xs font-black flex items-center justify-center gap-1.5"
               >
-                <CheckCircle2 className="w-4 h-4" /> Reveal &amp; Tally
+                <CheckCircle2 className="w-4 h-4" />
+                {room.status === "ACTIVE" && remainingMs > 0
+                  ? `Reveal & Tally (${remainingSec}s)`
+                  : "Reveal & Tally"}
               </button>
             </div>
+
+            {room.status === "ACTIVE" && remainingMs <= 0 && phoneActiveTeams.length > 0 && (
+              <div className="rounded-lg bg-amber-500/20 border border-amber-400/60 px-3 py-2 text-[11px] text-amber-100 font-semibold">
+                Wait before revealing: {phoneActiveTeams.map((t) => t.team_name).join(", ")}{" "}
+                still on Phone a Friend!
+              </div>
+            )}
           </div>
         </div>
 
@@ -823,7 +953,7 @@ export default function HostDashboardPage() {
                       {team.tab_warnings >= 2 ? (
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-500/25 border border-rose-400 text-rose-200 font-black">
                           <AlertTriangle className="w-3 h-3" /> {team.tab_warnings} (-
-                          {(team.tab_warnings - 1) * 200})
+                          {(team.tab_warnings - 1) * 50})
                         </span>
                       ) : team.tab_warnings === 1 ? (
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/25 border border-amber-400 text-amber-200 font-black">
@@ -834,38 +964,55 @@ export default function HostDashboardPage() {
                       )}
                     </td>
                     <td className="px-3 py-3 text-right">
-                      <div className="inline-flex items-center gap-1">
+                      <div className="inline-flex items-center gap-1.5">
                         <button
                           type="button"
+                          disabled={busy}
                           suppressHydrationWarning
-                          title="Add +50 KBC pts"
-                          onClick={() =>
-                            handleUpdateTeam(team.id, {
-                              kbc_score: team.kbc_score + 50,
-                              score: team.score + 50,
-                            })
-                          }
-                          className="px-2 py-1 rounded bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30 font-bold"
+                          title="Add custom points"
+                          onClick={() => {
+                            setScoreModal({ team, sign: 1 });
+                            setScoreAmount("");
+                          }}
+                          className="w-7 h-7 rounded bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/35 font-black text-sm"
                         >
-                          +50
+                          +
                         </button>
                         <button
                           type="button"
+                          disabled={busy}
                           suppressHydrationWarning
-                          title="Subtract -50 KBC pts"
-                          onClick={() =>
-                            handleUpdateTeam(team.id, {
-                              kbc_score: team.kbc_score - 50,
-                              score: team.score - 50,
-                            })
-                          }
-                          className="px-2 py-1 rounded bg-amber-500/20 text-amber-300 hover:bg-amber-500/30 font-bold"
+                          title="Subtract custom points"
+                          onClick={() => {
+                            setScoreModal({ team, sign: -1 });
+                            setScoreAmount("");
+                          }}
+                          className="w-7 h-7 rounded bg-amber-500/20 text-amber-300 hover:bg-amber-500/35 font-black text-sm"
                         >
-                          -50
+                          −
                         </button>
+                        {team.is_claimed && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            suppressHydrationWarning
+                            title="Release claim so this team can re-login"
+                            onClick={() =>
+                              handleUpdateTeam(
+                                team.id,
+                                { is_claimed: false },
+                                `Unlocked "${team.team_name}" — they can claim again.`
+                              )
+                            }
+                            className="px-2 py-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-200 font-bold inline-flex items-center gap-1"
+                          >
+                            <Unlock className="w-3 h-3" /> Unlock
+                          </button>
+                        )}
                         {room.status === "LOBBY" && (
                           <button
                             type="button"
+                            disabled={busy}
                             suppressHydrationWarning
                             title="Delete team"
                             onClick={() => handleDeleteTeam(team.id)}
@@ -890,6 +1037,103 @@ export default function HostDashboardPage() {
           </table>
         </div>
       </section>
+
+      {/* DYNAMIC SCORE OVERRIDE MODAL */}
+      {scoreModal && (
+        <div
+          className="fixed inset-0 z-50 bg-kbc-navy/85 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setScoreModal(null)}
+        >
+          <form
+            onSubmit={handleApplyScoreAdjustment}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-xs rounded-2xl bg-kbc-card kbc-gold-border p-5 space-y-4"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <p className="text-[10px] uppercase tracking-wider text-slate-400 font-bold">
+                  Score Override
+                </p>
+                <h3 className="text-lg font-black text-white">{scoreModal.team.team_name}</h3>
+                <p className="text-xs text-amber-300">
+                  Current Total: {scoreModal.team.score} pts
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setScoreModal(null)}
+                className="text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setScoreModal((m) => (m ? { ...m, sign: 1 } : null))}
+                className={`rounded-xl py-2 text-xs font-black border ${
+                  scoreModal.sign === 1
+                    ? "bg-emerald-500/25 border-emerald-400 text-emerald-200"
+                    : "bg-kbc-navy border-slate-700 text-slate-400"
+                }`}
+              >
+                + Add
+              </button>
+              <button
+                type="button"
+                onClick={() => setScoreModal((m) => (m ? { ...m, sign: -1 } : null))}
+                className={`rounded-xl py-2 text-xs font-black border ${
+                  scoreModal.sign === -1
+                    ? "bg-rose-500/25 border-rose-400 text-rose-200"
+                    : "bg-kbc-navy border-slate-700 text-slate-400"
+                }`}
+              >
+                − Subtract
+              </button>
+            </div>
+
+            <input
+              type="number"
+              min="1"
+              step="1"
+              inputMode="numeric"
+              autoFocus
+              value={scoreAmount}
+              onChange={(e) => setScoreAmount(e.target.value)}
+              placeholder="Enter points (e.g. 25)"
+              className="w-full rounded-xl bg-kbc-navy border border-indigo-500/50 px-3.5 py-2.5 text-center text-lg font-mono font-bold text-white focus:outline-none focus:border-amber-400"
+            />
+
+            {parsedModalMag > 0 && (
+              <p className="text-center text-xs text-slate-300">
+                New Total:{" "}
+                <strong className="text-amber-300 font-mono">
+                  {scoreModal.team.score + scoreModal.sign * parsedModalMag} pts
+                </strong>{" "}
+                ({scoreModal.sign > 0 ? `+${parsedModalMag}` : `-${parsedModalMag}`})
+              </p>
+            )}
+
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setScoreModal(null)}
+                className="flex-1 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 py-2.5 text-xs font-bold"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={busy || parsedModalMag <= 0}
+                className="flex-1 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-40 text-kbc-navy py-2.5 text-xs font-black"
+              >
+                Apply
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </main>
   );
 }

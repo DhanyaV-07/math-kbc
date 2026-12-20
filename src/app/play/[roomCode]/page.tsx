@@ -8,6 +8,7 @@ import {
   Clock,
   PhoneCall,
   Scissors,
+  Search,
   ShieldAlert,
   Sparkles,
   Trophy,
@@ -25,6 +26,11 @@ import type { GameRoom, OptionLetter, Question, Team, TeamAnswer } from "@/lib/t
 
 const OPTIONS: OptionLetter[] = ["A", "B", "C", "D"];
 
+type MatchedTeamPreview = Pick<
+  Team,
+  "id" | "room_id" | "team_name" | "starting_score" | "kbc_score" | "score" | "is_claimed"
+>;
+
 export default function PlayRoomPage() {
   const params = useParams<{ roomCode: string }>();
   const roomCode = (params?.roomCode ?? "").toUpperCase();
@@ -33,14 +39,19 @@ export default function PlayRoomPage() {
   const [error, setError] = useState("");
   const [room, setRoom] = useState<GameRoom | null>(null);
   const [questions, setQuestions] = useState<Question[]>([]);
-  const [teams, setTeams] = useState<Team[]>([]);
   const [myTeamId, setMyTeamId] = useState<string | null>(null);
+  const [myTeam, setMyTeam] = useState<Team | null>(null);
   const [myAnswer, setMyAnswer] = useState<TeamAnswer | null>(null);
   const [selectedOption, setSelectedOption] = useState<OptionLetter | null>(null);
   const [savingOption, setSavingOption] = useState<OptionLetter | null>(null);
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [clockOffsetMs, setClockOffsetMs] = useState(0);
+
+  // Team Name Lookup State (prevents seeing or claiming other teams)
+  const [teamNameInput, setTeamNameInput] = useState("");
+  const [lookupError, setLookupError] = useState("");
+  const [matchedTeam, setMatchedTeam] = useState<MatchedTeamPreview | null>(null);
 
   // Refs to prevent race conditions when switching answers quickly
   const saveSeqRef = useRef(0);
@@ -53,12 +64,9 @@ export default function PlayRoomPage() {
   const [callRemainingSec, setCallRemainingSec] = useState(60);
   const autoEndedCallRef = useRef(false);
 
+  // sessionStorage keeps login across refreshes in the SAME tab,
+  // while opening the URL in a NEW tab starts logged out.
   const storageKey = `math_kbc_team_${roomCode}`;
-
-  const myTeam = useMemo(
-    () => teams.find((t) => t.id === myTeamId) ?? null,
-    [teams, myTeamId]
-  );
 
   const isPhoneFrozen =
     myTeam?.active_lifeline === "PHONE_WAITING" ||
@@ -86,7 +94,7 @@ export default function PlayRoomPage() {
       .catch(() => {});
   }, []);
 
-  // Initial room + teams + questions load
+  // Initial room + questions load (never downloads other teams)
   const loadRoomData = useCallback(async () => {
     if (!roomCode) return;
     setLoading(true);
@@ -102,28 +110,32 @@ export default function PlayRoomPage() {
       return;
     }
 
-    const [{ data: qData }, { data: tData }] = await Promise.all([
-      supabase
-        .from("questions")
-        .select("*")
-        .eq("set_id", roomData.set_id)
-        .order("order_index", { ascending: true }),
-      supabase
-        .from("teams")
-        .select("*")
-        .eq("room_id", roomData.id)
-        .order("team_name", { ascending: true }),
-    ]);
+    const { data: qData } = await supabase
+      .from("questions")
+      .select("*")
+      .eq("set_id", roomData.set_id)
+      .order("order_index", { ascending: true });
 
     setRoom(roomData);
     setQuestions((qData ?? []) as Question[]);
-    setTeams((tData ?? []) as Team[]);
 
-    // Auto-reconnect saved team from localStorage
+    // Restore session ONLY if refreshing the same tab
     const savedTeamId =
-      typeof window !== "undefined" ? localStorage.getItem(storageKey) : null;
-    if (savedTeamId && (tData ?? []).some((t) => t.id === savedTeamId)) {
-      setMyTeamId(savedTeamId);
+      typeof window !== "undefined" ? sessionStorage.getItem(storageKey) : null;
+    if (savedTeamId) {
+      const { data: savedTeam } = await supabase
+        .from("teams")
+        .select("*")
+        .eq("id", savedTeamId)
+        .eq("room_id", roomData.id)
+        .maybeSingle<Team>();
+
+      if (savedTeam) {
+        setMyTeam(savedTeam);
+        setMyTeamId(savedTeam.id);
+      } else {
+        sessionStorage.removeItem(storageKey);
+      }
     }
     setLoading(false);
   }, [roomCode, storageKey]);
@@ -159,73 +171,70 @@ export default function PlayRoomPage() {
     fetchMyAnswer();
   }, [fetchMyAnswer]);
 
-  // Supabase Realtime subscriptions for room, teams, and my team_answers
+  // Supabase Realtime subscriptions (scoped to room + own team only)
   useEffect(() => {
     if (!room?.id) return;
 
-    const channel = supabase
-      .channel(`play-room-${room.id}`)
-      .on(
-        "postgres_changes",
-        {
-          event: "UPDATE",
-          schema: "public",
-          table: "game_rooms",
-          filter: `id=eq.${room.id}`,
-        },
-        (payload) => {
-          setRoom(payload.new as GameRoom);
-        }
-      )
-      .on(
-        "postgres_changes",
-        {
-          event: "*",
-          schema: "public",
-          table: "teams",
-          filter: `room_id=eq.${room.id}`,
-        },
-        (payload) => {
-          if (payload.eventType === "INSERT") {
-            setTeams((prev) =>
-              [...prev, payload.new as Team].sort((a, b) =>
-                a.team_name.localeCompare(b.team_name)
-              )
-            );
-          } else if (payload.eventType === "UPDATE") {
-            const updated = payload.new as Team;
-            setTeams((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
-          } else if (payload.eventType === "DELETE") {
-            const deletedId = (payload.old as { id: string }).id;
-            setTeams((prev) => prev.filter((t) => t.id !== deletedId));
-          }
-        }
-      )
-      .on(
-        "postgres_changes",
-        {
-          event: "*",
-          schema: "public",
-          table: "team_answers",
-          filter: `room_id=eq.${room.id}`,
-        },
-        (payload) => {
-          const ans = payload.new as TeamAnswer;
-          if (ans && ans.team_id === myTeamId && ans.question_id === currentQuestion?.id) {
-            setMyAnswer(ans);
-            if (savingCountRef.current === 0) {
-              setSelectedOption(ans.selected_option ?? null);
-              lastSavedOptionRef.current = ans.selected_option ?? null;
+    const channel = supabase.channel(`play-room-${room.id}-${myTeamId ?? "join"}`).on(
+      "postgres_changes",
+      {
+        event: "UPDATE",
+        schema: "public",
+        table: "game_rooms",
+        filter: `id=eq.${room.id}`,
+      },
+      (payload) => {
+        setRoom(payload.new as GameRoom);
+      }
+    );
+
+    if (myTeamId) {
+      channel
+        .on(
+          "postgres_changes",
+          {
+            event: "*",
+            schema: "public",
+            table: "teams",
+            filter: `id=eq.${myTeamId}`,
+          },
+          (payload) => {
+            if (payload.eventType === "UPDATE") {
+              setMyTeam(payload.new as Team);
+            } else if (payload.eventType === "DELETE") {
+              sessionStorage.removeItem(storageKey);
+              setMyTeamId(null);
+              setMyTeam(null);
             }
           }
-        }
-      )
-      .subscribe();
+        )
+        .on(
+          "postgres_changes",
+          {
+            event: "*",
+            schema: "public",
+            table: "team_answers",
+            filter: `room_id=eq.${room.id}`,
+          },
+          (payload) => {
+            const ans = payload.new as TeamAnswer;
+            if (ans && ans.team_id === myTeamId && ans.question_id === currentQuestion?.id) {
+              setMyAnswer(ans);
+              if (savingCountRef.current === 0) {
+                setSelectedOption(ans.selected_option ?? null);
+                lastSavedOptionRef.current = ans.selected_option ?? null;
+              }
+            }
+          }
+        );
+    }
+
+    channel.subscribe();
 
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [room?.id, myTeamId, currentQuestion?.id]);
+  }, [room?.id, myTeamId, currentQuestion?.id, storageKey]);
 
   // Helper to call /api/game/action
   const callAction = useCallback(async (payload: Record<string, unknown>) => {
@@ -291,18 +300,50 @@ export default function PlayRoomPage() {
   }, [myTeam, clockOffsetMs, callAction]);
 
   // Actions
-  const handleClaimTeam = async (team: Team, forceReconnect = false) => {
+  const handleLookupTeam = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!room) return;
+    const cleaned = teamNameInput.trim();
+    if (!cleaned) {
+      setLookupError("Please enter your team name.");
+      return;
+    }
+    setLookupError("");
+    setMatchedTeam(null);
     setBusy(true);
     try {
-      await callAction({
-        action: "CLAIM_TEAM",
-        teamId: team.id,
-        forceReconnect,
+      const data = await callAction({
+        action: "FIND_TEAM",
+        roomId: room.id,
+        teamName: cleaned,
       });
-      localStorage.setItem(storageKey, team.id);
-      setMyTeamId(team.id);
+      setMatchedTeam(data.team as MatchedTeamPreview);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "Could not claim team");
+      setLookupError(err instanceof Error ? err.message : "Could not find your team.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleClaimTeam = async (teamId: string) => {
+    setBusy(true);
+    setLookupError("");
+    try {
+      const data = await callAction({
+        action: "CLAIM_TEAM",
+        teamId,
+      });
+      const claimed = data.team as Team;
+      sessionStorage.setItem(storageKey, claimed.id);
+      setMyTeam(claimed);
+      setMyTeamId(claimed.id);
+      setMatchedTeam(null);
+      setTeamNameInput("");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Could not claim team";
+      setLookupError(msg);
+      showToast(msg);
+      setMatchedTeam((prev) => (prev ? { ...prev, is_claimed: true } : null));
     } finally {
       setBusy(false);
     }
@@ -454,79 +495,110 @@ export default function PlayRoomPage() {
   }
 
   // ---------------------------------------------------------------------------
-  // SCREEN 1: Team Selection / Claim Screen
+  // SCREEN 1: Team Name Lookup & Single-Team Claim Screen
   // ---------------------------------------------------------------------------
   if (!myTeam) {
     return (
-      <main className="min-h-screen max-w-md mx-auto px-4 py-6 flex flex-col gap-4">
-        <div className="text-center space-y-1">
+      <main className="min-h-screen max-w-md mx-auto px-4 py-8 flex flex-col justify-center gap-4">
+        <div className="text-center space-y-1.5">
           <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-400/15 border border-amber-400/40 text-amber-300 text-xs font-mono font-bold">
             ROOM {room.room_code}
           </div>
-          <h1 className="text-2xl font-black text-white">Select Your Team</h1>
+          <h1 className="text-2xl font-black text-white">Claim Your Team</h1>
           <p className="text-xs text-slate-300">
-            Tap your pre-registered team name below to claim this device.
+            Enter your exact registered team name (upper or lower case both work).
           </p>
         </div>
 
-        {toast && (
-          <div className="rounded-xl bg-rose-500/20 border border-rose-400/50 px-4 py-2.5 text-xs text-rose-200 text-center">
-            {toast}
+        <form
+          onSubmit={handleLookupTeam}
+          className="rounded-2xl bg-kbc-card/90 kbc-gold-border p-5 space-y-3.5"
+        >
+          <div className="space-y-1.5">
+            <label
+              htmlFor="team-name-lookup"
+              className="block text-xs font-semibold uppercase tracking-wider text-amber-300"
+            >
+              Your Team Name
+            </label>
+            <input
+              id="team-name-lookup"
+              type="text"
+              value={teamNameInput}
+              onChange={(e) => {
+                setTeamNameInput(e.target.value);
+                setLookupError("");
+              }}
+              placeholder="e.g. Team Alpha"
+              autoComplete="off"
+              suppressHydrationWarning
+              className="w-full rounded-xl bg-kbc-navy/90 border border-indigo-500/40 px-4 py-3 text-base text-white placeholder:text-slate-600 focus:outline-none focus:border-amber-400"
+            />
           </div>
-        )}
 
-        {teams.length === 0 ? (
-          <div className="rounded-2xl bg-kbc-card/80 kbc-gold-border p-6 text-center space-y-2">
-            <Clock className="w-8 h-8 text-amber-400 mx-auto animate-pulse" />
-            <p className="text-sm font-semibold text-white">Waiting for Host Roster...</p>
-            <p className="text-xs text-slate-400">
-              Your Host is adding teams. They will appear here automatically.
-            </p>
-          </div>
-        ) : (
-          <div className="space-y-2.5">
-            {teams.map((t) => (
-              <div
-                key={t.id}
-                className={`rounded-xl border p-3.5 flex items-center justify-between gap-3 transition ${
-                  t.is_claimed
-                    ? "bg-slate-900/60 border-slate-700/60 opacity-75"
-                    : "bg-kbc-card/90 border-indigo-500/40 hover:border-amber-400"
-                }`}
-              >
-                <div className="min-w-0">
-                  <p className="font-bold text-white truncate">{t.team_name}</p>
-                  <p className="text-xs text-amber-300 font-medium">
-                    Carry-Over: {t.starting_score} pts
-                    {t.kbc_score !== 0
-                      ? ` • KBC: ${t.kbc_score > 0 ? "+" : ""}${t.kbc_score}`
-                      : ""}
-                  </p>
-                </div>
+          {lookupError && (
+            <p className="text-xs text-rose-400 font-medium text-center">{lookupError}</p>
+          )}
 
-                {!t.is_claimed ? (
-                  <button
-                    type="button"
-                    disabled={busy}
-                    suppressHydrationWarning
-                    onClick={() => handleClaimTeam(t, false)}
-                    className="shrink-0 rounded-lg bg-amber-400 hover:bg-amber-300 text-kbc-navy font-extrabold text-xs px-3.5 py-2 transition"
-                  >
-                    Claim
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={busy}
-                    suppressHydrationWarning
-                    onClick={() => handleClaimTeam(t, true)}
-                    className="shrink-0 rounded-lg bg-slate-800 border border-slate-600 text-slate-300 text-[11px] font-semibold px-2.5 py-1.5"
-                  >
-                    Reconnect
-                  </button>
-                )}
+          <button
+            type="submit"
+            disabled={busy || !teamNameInput.trim()}
+            suppressHydrationWarning
+            className="w-full flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-amber-400 to-amber-500 hover:from-amber-300 hover:to-amber-400 disabled:opacity-40 text-kbc-navy font-extrabold py-3 text-sm transition"
+          >
+            <Search className="w-4 h-4" />
+            {busy ? "Checking..." : "Find My Team"}
+          </button>
+        </form>
+
+        {matchedTeam && (
+          <div className="rounded-2xl bg-kbc-card/95 border border-emerald-400/50 p-4 space-y-3">
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-[10px] uppercase tracking-wider text-emerald-300 font-bold">
+                  Team Found
+                </p>
+                <p className="text-lg font-black text-white truncate">
+                  {matchedTeam.team_name}
+                </p>
+                <p className="text-xs text-amber-300 font-medium">
+                  Carry-Over: {matchedTeam.starting_score} pts
+                  {matchedTeam.kbc_score !== 0
+                    ? ` • KBC: ${matchedTeam.kbc_score > 0 ? "+" : ""}${matchedTeam.kbc_score}`
+                    : ""}
+                </p>
               </div>
-            ))}
+            </div>
+
+            {!matchedTeam.is_claimed ? (
+              <button
+                type="button"
+                disabled={busy}
+                suppressHydrationWarning
+                onClick={() => handleClaimTeam(matchedTeam.id)}
+                className="w-full rounded-xl bg-emerald-400 hover:bg-emerald-300 disabled:opacity-40 text-kbc-navy font-black py-3 text-sm transition"
+              >
+                Claim {matchedTeam.team_name}
+              </button>
+            ) : (
+              <div className="rounded-xl bg-rose-500/15 border border-rose-400/40 px-3.5 py-2.5 text-xs text-rose-200 text-center">
+                This team is already claimed in another tab or device. If you lost access, ask
+                the Host to click <strong>Unlock</strong> next to your team name.
+              </div>
+            )}
+
+            <button
+              type="button"
+              suppressHydrationWarning
+              onClick={() => {
+                setMatchedTeam(null);
+                setTeamNameInput("");
+                setLookupError("");
+              }}
+              className="w-full text-[11px] text-slate-400 hover:text-slate-200 underline"
+            >
+              Not your team? Search again
+            </button>
           </div>
         )}
       </main>
@@ -575,18 +647,18 @@ export default function PlayRoomPage() {
             <div className="text-xs text-white">
               {myTeam.tab_warnings >= 2 ? (
                 <>
-                  <p className="font-extrabold">PENALTY APPLIED: -200 PTS!</p>
+                  <p className="font-extrabold">PENALTY APPLIED: -50 PTS!</p>
                   <p>
-                    Tab switch / minimize detected ({myTeam.tab_warnings} logged). -200 pts
-                    deducted — stay on this screen!
+                    Tab switch detected ({myTeam.tab_warnings} logged). -50 pts deducted — stay
+                    on this tab!
                   </p>
                 </>
               ) : (
                 <>
                   <p className="font-extrabold">WARNING 1: STAY ON THIS TAB!</p>
                   <p>
-                    Tab switch / minimize detected ({myTeam.tab_warnings || 1} logged).
-                    Another switch will deduct -200 points.
+                    Tab switch detected ({myTeam.tab_warnings || 1} logged). Another switch
+                    will deduct -50 points.
                   </p>
                 </>
               )}
@@ -624,7 +696,7 @@ export default function PlayRoomPage() {
             <p>• 8 questions, 30s each. Your last tapped option at 0s counts!</p>
             <p>• Wrong answer = -20% pts • No answer = -10 pts (no elimination).</p>
             <p>• 2 lifelines total for the wave: 50-50 and Phone a Friend.</p>
-            <p>• Tab switch: 1st = warning, 2nd+ = -200 pts penalty.</p>
+            <p>• Tab switch: 1st = warning, 2nd+ = -50 pts penalty.</p>
           </div>
           <p className="text-xs text-cyan-300 animate-pulse font-semibold mt-1">
             Waiting for Host to push Question 1...

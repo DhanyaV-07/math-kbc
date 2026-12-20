@@ -2,8 +2,7 @@
 
 import React, { useState } from "react";
 import { useRouter } from "next/navigation";
-import Link from "next/link";
-import { Sparkles, Users, Monitor, ShieldCheck, ArrowRight } from "lucide-react";
+import { Sparkles, Users, ArrowRight } from "lucide-react";
 
 export default function HomePage() {
   const router = useRouter();
@@ -12,7 +11,7 @@ export default function HomePage() {
 
   const handleJoin = (e: React.FormEvent) => {
     e.preventDefault();
-    const cleaned = roomCode.trim().toUpperCase();
+    const cleaned = roomCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
     if (cleaned.length < 4) {
       setError("Please enter a valid 6-character room code.");
       return;
@@ -33,7 +32,7 @@ export default function HomePage() {
             MATH KBC
           </h1>
           <p className="text-sm text-slate-300">
-            Enter your Wave Room Code to select your team and play live.
+            Enter your Wave Room Code to join and play live.
           </p>
         </div>
 
@@ -53,7 +52,9 @@ export default function HomePage() {
               id="room-code"
               type="text"
               value={roomCode}
-              onChange={(e) => setRoomCode(e.target.value.toUpperCase())}
+              onChange={(e) =>
+                setRoomCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ""))
+              }
               placeholder="e.g. KBC742"
               maxLength={8}
               suppressHydrationWarning
@@ -75,37 +76,6 @@ export default function HomePage() {
             <ArrowRight className="w-4 h-4" />
           </button>
         </form>
-
-        {/* Quick Links for Host & Stage */}
-        <div className="grid grid-cols-2 gap-3">
-          <Link
-            href="/admin/questions"
-            className="flex items-center justify-center gap-2 rounded-xl bg-kbc-deep/80 border border-indigo-500/30 hover:border-amber-400/50 px-4 py-3 text-xs font-semibold text-slate-200 transition"
-          >
-            <ShieldCheck className="w-4 h-4 text-amber-400" />
-            Host Question CMS
-          </Link>
-          <button
-            type="button"
-            suppressHydrationWarning
-            onClick={() => {
-              const cleaned = roomCode.trim().toUpperCase();
-              if (!cleaned) {
-                setError("Enter a room code above to open Stage Projector.");
-                return;
-              }
-              router.push(`/stage/${cleaned}`);
-            }}
-            className="flex items-center justify-center gap-2 rounded-xl bg-kbc-deep/80 border border-indigo-500/30 hover:border-cyan-400/50 px-4 py-3 text-xs font-semibold text-slate-200 transition"
-          >
-            <Monitor className="w-4 h-4 text-cyan-400" />
-            Stage Projector
-          </button>
-        </div>
-
-        <p className="text-center text-[11px] text-slate-500">
-          Host Dashboard URL: <span className="font-mono text-slate-400">/host/[ROOM_CODE]</span>
-        </p>
       </div>
     </main>
   );

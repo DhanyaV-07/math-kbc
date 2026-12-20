@@ -93,7 +93,10 @@ export default function StageProjectorPage() {
         { event: "*", schema: "public", table: "teams", filter: `room_id=eq.${room.id}` },
         (payload) => {
           if (payload.eventType === "INSERT") {
-            setTeams((prev) => [...prev, payload.new as Team]);
+            const created = payload.new as Team;
+            setTeams((prev) =>
+              prev.some((t) => t.id === created.id) ? prev : [...prev, created]
+            );
           } else if (payload.eventType === "UPDATE") {
             const u = payload.new as Team;
             setTeams((prev) => prev.map((t) => (t.id === u.id ? u : t)));
@@ -173,6 +176,7 @@ export default function StageProjectorPage() {
 
   const remainingSec = Math.ceil(remainingMs / 1000);
   const pct = Math.min(100, Math.max(0, (remainingMs / QUESTION_DURATION_MS) * 100));
+  const inLiveRound = room.status !== "LOBBY" && room.status !== "COMPLETED";
 
   return (
     <main className="min-h-screen px-8 py-6 flex flex-col gap-6 max-w-[1680px] mx-auto">
@@ -213,109 +217,106 @@ export default function StageProjectorPage() {
       {/* Main Split / Full Grid */}
       <div
         className={`flex-1 grid gap-6 ${
-          showQuestionView && currentQuestion && room.status !== "LOBBY" && room.status !== "COMPLETED"
+          showQuestionView && currentQuestion && inLiveRound
             ? "grid-cols-1 lg:grid-cols-12"
             : "grid-cols-1"
         }`}
       >
         {/* LEFT: Big-Screen Question Display (NEVER shows private 50-50 hidden options) */}
-        {showQuestionView &&
-          currentQuestion &&
-          room.status !== "LOBBY" &&
-          room.status !== "COMPLETED" && (
-            <section className="lg:col-span-7 flex flex-col gap-5">
-              {/* Question Header & 30s Countdown */}
-              <div className="rounded-2xl bg-kbc-card/90 kbc-gold-border p-5 space-y-3">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-3">
-                    <span className="px-4 py-1.5 rounded-full bg-indigo-500/30 border border-indigo-400/50 text-indigo-100 font-extrabold text-base">
-                      Question {currentQuestion.order_index} of {questions.length}
-                    </span>
-                    <span className="px-4 py-1.5 rounded-full bg-amber-400/20 border border-amber-400 text-amber-300 font-black text-base">
-                      +{currentQuestion.points} POINTS
-                    </span>
-                  </div>
+        {showQuestionView && currentQuestion && inLiveRound && (
+          <section className="lg:col-span-7 flex flex-col gap-5">
+            {/* Question Header & 30s Countdown */}
+            <div className="rounded-2xl bg-kbc-card/90 kbc-gold-border p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-3">
+                  <span className="px-4 py-1.5 rounded-full bg-indigo-500/30 border border-indigo-400/50 text-indigo-100 font-extrabold text-base">
+                    Question {currentQuestion.order_index} of {questions.length}
+                  </span>
+                  <span className="px-4 py-1.5 rounded-full bg-amber-400/20 border border-amber-400 text-amber-300 font-black text-base">
+                    +{currentQuestion.points} POINTS
+                  </span>
+                </div>
+                <div
+                  className={`flex items-center gap-2 font-mono text-3xl font-black ${
+                    room.status === "PAUSED"
+                      ? "text-cyan-300"
+                      : remainingSec <= 8 && room.status === "ACTIVE"
+                      ? "text-rose-400 animate-pulse"
+                      : "text-amber-300"
+                  }`}
+                >
+                  <Clock className="w-7 h-7" />
+                  {room.status === "REVEALED"
+                    ? "REVEALED"
+                    : room.status === "PAUSED"
+                    ? `PAUSED ${remainingSec}s`
+                    : `${remainingSec}s`}
+                </div>
+              </div>
+              <div className="h-3 w-full rounded-full bg-slate-800 overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-100 ${
+                    remainingSec <= 8
+                      ? "bg-rose-500"
+                      : "bg-gradient-to-r from-amber-400 via-amber-300 to-cyan-400"
+                  }`}
+                  style={{ width: `${room.status === "REVEALED" ? 0 : pct}%` }}
+                />
+              </div>
+            </div>
+
+            {/* Question Text + Optional Image */}
+            <div className="rounded-3xl bg-kbc-card/95 kbc-gold-border p-7 space-y-5 flex-1 flex flex-col justify-center">
+              <div className="text-2xl xl:text-3xl font-bold text-white leading-relaxed">
+                <MathText text={currentQuestion.question_text} />
+              </div>
+              {currentQuestion.image_url && (
+                <img
+                  src={currentQuestion.image_url}
+                  alt="Stage question graphic"
+                  className="max-h-64 mx-auto object-contain rounded-2xl border border-indigo-400/30 bg-kbc-navy/80 p-2"
+                />
+              )}
+            </div>
+
+            {/* 4 Big-Screen Options (All 4 always visible on Stage!) */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              {OPTIONS.map((letter) => {
+                const isCorrectReveal =
+                  room.status === "REVEALED" && currentQuestion.correct_option === letter;
+
+                return (
                   <div
-                    className={`flex items-center gap-2 font-mono text-3xl font-black ${
-                      room.status === "PAUSED"
-                        ? "text-cyan-300"
-                        : remainingSec <= 8 && room.status === "ACTIVE"
-                        ? "text-rose-400 animate-pulse"
-                        : "text-amber-300"
+                    key={letter}
+                    className={`rounded-2xl border-2 px-5 py-4 flex items-start gap-4 transition-all duration-500 ${
+                      isCorrectReveal
+                        ? "bg-emerald-500/30 border-emerald-400 scale-[1.02] shadow-xl shadow-emerald-500/30"
+                        : "bg-kbc-deep/90 border-amber-400/35"
                     }`}
                   >
-                    <Clock className="w-7 h-7" />
-                    {room.status === "REVEALED"
-                      ? "REVEALED"
-                      : room.status === "PAUSED"
-                      ? `PAUSED ${remainingSec}s`
-                      : `${remainingSec}s`}
-                  </div>
-                </div>
-                <div className="h-3 w-full rounded-full bg-slate-800 overflow-hidden">
-                  <div
-                    className={`h-full transition-all duration-100 ${
-                      remainingSec <= 8
-                        ? "bg-rose-500"
-                        : "bg-gradient-to-r from-amber-400 via-amber-300 to-cyan-400"
-                    }`}
-                    style={{ width: `${room.status === "REVEALED" ? 0 : pct}%` }}
-                  />
-                </div>
-              </div>
-
-              {/* Question Text + Optional Image */}
-              <div className="rounded-3xl bg-kbc-card/95 kbc-gold-border p-7 space-y-5 flex-1 flex flex-col justify-center">
-                <div className="text-2xl xl:text-3xl font-bold text-white leading-relaxed">
-                  <MathText text={currentQuestion.question_text} />
-                </div>
-                {currentQuestion.image_url && (
-                  <img
-                    src={currentQuestion.image_url}
-                    alt="Stage question graphic"
-                    className="max-h-64 mx-auto object-contain rounded-2xl border border-indigo-400/30 bg-kbc-navy/80 p-2"
-                  />
-                )}
-              </div>
-
-              {/* 4 Big-Screen Options (All 4 always visible on Stage!) */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                {OPTIONS.map((letter) => {
-                  const isCorrectReveal =
-                    room.status === "REVEALED" && currentQuestion.correct_option === letter;
-
-                  return (
-                    <div
-                      key={letter}
-                      className={`rounded-2xl border-2 px-5 py-4 flex items-start gap-4 transition-all duration-500 ${
+                    <span
+                      className={`shrink-0 w-10 h-10 rounded-xl flex items-center justify-center font-mono font-black text-lg ${
                         isCorrectReveal
-                          ? "bg-emerald-500/30 border-emerald-400 scale-[1.02] shadow-xl shadow-emerald-500/30"
-                          : "bg-kbc-deep/90 border-amber-400/35"
+                          ? "bg-emerald-400 text-kbc-navy"
+                          : "bg-kbc-navy border border-amber-400/50 text-amber-300"
                       }`}
                     >
-                      <span
-                        className={`shrink-0 w-10 h-10 rounded-xl flex items-center justify-center font-mono font-black text-lg ${
-                          isCorrectReveal
-                            ? "bg-emerald-400 text-kbc-navy"
-                            : "bg-kbc-navy border border-amber-400/50 text-amber-300"
-                        }`}
-                      >
-                        {letter}
-                      </span>
-                      <span className="text-lg xl:text-xl font-semibold text-white leading-snug pt-0.5">
-                        <MathText text={optionText(letter)} />
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
-          )}
+                      {letter}
+                    </span>
+                    <span className="text-lg xl:text-xl font-semibold text-white leading-snug pt-0.5">
+                      <MathText text={optionText(letter)} />
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
 
         {/* RIGHT (or FULL): Live Dynamic Leaderboard */}
         <section
           className={`${
-            showQuestionView && currentQuestion && room.status !== "LOBBY" && room.status !== "COMPLETED"
+            showQuestionView && currentQuestion && inLiveRound
               ? "lg:col-span-5"
               : "max-w-5xl mx-auto w-full"
           } rounded-3xl bg-kbc-card/90 kbc-gold-border p-6 flex flex-col gap-4`}
@@ -340,11 +341,26 @@ export default function StageProjectorPage() {
               {rankedTeams.map((team, idx) => {
                 const rank = idx + 1;
                 const isTop = rank === 1;
+                const curAns = currentAnswersByTeam.get(team.id);
+
+                // Highlight lifelines used THIS round; disable/strike only from NEXT round on
+                const used5050ThisQ =
+                  inLiveRound &&
+                  Boolean(curAns?.hidden_options && curAns.hidden_options.length > 0);
+                const isPhoneNow =
+                  inLiveRound &&
+                  (team.active_lifeline === "PHONE_WAITING" ||
+                    team.active_lifeline === "PHONE_CALLING");
+                const usedPhoneThisQ =
+                  inLiveRound && (isPhoneNow || team.personal_remaining_ms != null);
+
                 return (
                   <div
                     key={team.id}
                     className={`rounded-2xl border px-4 py-3.5 flex items-center justify-between gap-4 transition-all ${
-                      isTop
+                      used5050ThisQ || usedPhoneThisQ
+                        ? "bg-gradient-to-r from-cyan-500/20 via-kbc-deep to-amber-400/10 border-cyan-300 shadow-md shadow-cyan-500/20"
+                        : isTop
                         ? "bg-gradient-to-r from-amber-400/20 to-kbc-deep border-amber-400 shadow-md shadow-amber-500/15"
                         : "bg-kbc-deep/85 border-indigo-500/30"
                     }`}
@@ -371,30 +387,40 @@ export default function StageProjectorPage() {
                           </p>
                         </div>
 
-                        {/* Remaining / Active Lifeline Icons */}
+                        {/* Lifeline Badges: Highlighted for current round, disabled next round */}
                         <div className="flex items-center gap-2 mt-1">
                           <span
                             title="50-50"
-                            className={`inline-flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded ${
-                              team.used_5050
+                            className={`inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded font-semibold ${
+                              used5050ThisQ
+                                ? "bg-amber-400 text-kbc-navy font-black ring-2 ring-amber-200 shadow-sm shadow-amber-400/50"
+                                : team.used_5050
                                 ? "text-slate-600 line-through"
                                 : "bg-amber-400/10 text-amber-300"
                             }`}
                           >
-                            <Scissors className="w-3 h-3" /> 50:50
+                            <Scissors className="w-3 h-3" />
+                            {used5050ThisQ ? "50:50 (Active)" : "50:50"}
                           </span>
+
                           <span
                             title="Phone a Friend"
-                            className={`inline-flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded ${
-                              team.active_lifeline === "PHONE_CALLING" ||
-                              team.active_lifeline === "PHONE_WAITING"
-                                ? "bg-cyan-400/25 text-cyan-200 animate-pulse font-bold"
+                            className={`inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded font-semibold ${
+                              isPhoneNow
+                                ? "bg-cyan-400 text-kbc-navy font-black ring-2 ring-cyan-200 animate-pulse"
+                                : usedPhoneThisQ
+                                ? "bg-cyan-400 text-kbc-navy font-black ring-2 ring-cyan-200 shadow-sm shadow-cyan-400/50"
                                 : team.used_phone
                                 ? "text-slate-600 line-through"
                                 : "bg-cyan-400/10 text-cyan-300"
                             }`}
                           >
-                            <PhoneCall className="w-3 h-3" /> Phone
+                            <PhoneCall className="w-3 h-3" />
+                            {isPhoneNow
+                              ? "Phone (Live)"
+                              : usedPhoneThisQ
+                              ? "Phone (Used)"
+                              : "Phone"}
                           </span>
                         </div>
                       </div>
