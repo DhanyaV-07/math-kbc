@@ -28,8 +28,8 @@ import { supabase } from "@/lib/supabase";
 import { MathText } from "@/components/math/MathText";
 import {
   computeGlobalRemainingMs,
+  getQuestionDurationMs,
   getTotalScore,
-  QUESTION_DURATION_MS,
   sortLeaderboard,
 } from "@/lib/game-engine/rules";
 import type { GameRoom, Question, Team, TeamAnswer } from "@/lib/types";
@@ -50,7 +50,7 @@ export default function HostDashboardPage() {
   const [answers, setAnswers] = useState<TeamAnswer[]>([]);
   const [qrDataUrl, setQrDataUrl] = useState<string>("");
   const [clockOffsetMs, setClockOffsetMs] = useState(0);
-  const [remainingMs, setRemainingMs] = useState(QUESTION_DURATION_MS);
+  const [remainingMs, setRemainingMs] = useState(getQuestionDurationMs(1));
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [dupWarning, setDupWarning] = useState<string | null>(null);
@@ -202,7 +202,7 @@ export default function HostDashboardPage() {
     };
   }, [room?.id]);
 
-  // Timer ticker
+  // Timer ticker (escalates 30s -> 35s -> 40s -> 45s via rules.ts)
   useEffect(() => {
     if (!room) return;
     const tick = () => {
@@ -528,12 +528,6 @@ export default function HostDashboardPage() {
               </strong>
             </span>
             <span>
-              Volunteer Call PIN:{" "}
-              <strong className="font-mono text-cyan-300 text-sm tracking-widest">
-                {room.volunteer_pin}
-              </strong>
-            </span>
-            <span>
               Progress: <strong>Q{room.current_q_index} / {questions.length}</strong>
             </span>
           </div>
@@ -604,10 +598,6 @@ export default function HostDashboardPage() {
             )}
             <p className="font-mono text-2xl font-black tracking-[0.2em] text-amber-300">
               {room.room_code}
-            </p>
-            <p className="text-[11px] text-slate-400">
-              Volunteer PIN:{" "}
-              <span className="font-mono font-bold text-cyan-300">{room.volunteer_pin}</span>
             </p>
           </div>
 
@@ -762,7 +752,9 @@ export default function HostDashboardPage() {
           <div className="flex items-center justify-between">
             <h2 className="text-sm font-black uppercase tracking-wider text-indigo-300">
               {currentQuestion
-                ? `Active Question #${currentQuestion.order_index} (+${currentQuestion.points} pts)`
+                ? `Active Question #${currentQuestion.order_index} (+${currentQuestion.points} pts • ${Math.round(
+                    getQuestionDurationMs(currentQuestion.order_index) / 1000
+                  )}s)`
                 : "No Active Question Yet"}
             </h2>
             {currentQuestion && (
@@ -846,6 +838,7 @@ export default function HostDashboardPage() {
             <tbody className="divide-y divide-indigo-500/20">
               {sortedTeams.map((team) => {
                 const ans = currentAnswerMap.get(team.id);
+                const totalScore = getTotalScore(team);
                 return (
                   <tr
                     key={team.id}
@@ -855,12 +848,15 @@ export default function HostDashboardPage() {
                         : "hover:bg-kbc-deep/50"
                     }`}
                   >
-                    <td
-                      className={`px-3 py-3 font-mono font-black text-sm ${
-                        getTotalScore(team) < 0 ? "text-rose-300" : "text-amber-300"
-                      }`}
-                    >
-                      {getTotalScore(team)}
+                    <td className="px-4 py-3 font-bold text-white">
+                      <div>{team.team_name}</div>
+                      <span
+                        className={`text-[10px] font-semibold ${
+                          team.is_claimed ? "text-emerald-400" : "text-slate-500"
+                        }`}
+                      >
+                        {team.is_claimed ? "● Connected" : "○ Waiting"}
+                      </span>
                     </td>
                     <td className="px-3 py-3 font-mono text-slate-300">{team.starting_score}</td>
                     <td
@@ -872,10 +868,10 @@ export default function HostDashboardPage() {
                     </td>
                     <td
                       className={`px-3 py-3 font-mono font-black text-sm ${
-                        team.score < 0 ? "text-rose-300" : "text-amber-300"
+                        totalScore < 0 ? "text-rose-300" : "text-amber-300"
                       }`}
                     >
-                      {team.score}
+                      {totalScore}
                     </td>
                     <td className="px-3 py-3">
                       {ans?.selected_option ? (
@@ -1108,7 +1104,7 @@ export default function HostDashboardPage() {
                 New Total:{" "}
                 <strong className="text-amber-300 font-mono">
                   {getTotalScore(scoreModal.team) + scoreModal.sign * parsedModalMag} pts
-                </strong>
+                </strong>{" "}
                 ({scoreModal.sign > 0 ? `+${parsedModalMag}` : `-${parsedModalMag}`})
               </p>
             )}

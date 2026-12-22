@@ -1,13 +1,25 @@
 import type { GameRoom, OptionLetter, Team, TeamAnswer } from "@/lib/types";
 
 export const DEFAULT_POINT_LADDER = [50, 50, 100, 100, 150, 150, 200, 200] as const;
+export const QUESTION_DURATION_LADDER_MS = [
+  30_000, 30_000,
+  35_000, 35_000,
+  40_000, 40_000,
+  45_000, 45_000,
+] as const;
 export const QUESTION_DURATION_MS = 30_000;
 export const PHONE_CALL_DURATION_MS = 60_000;
 export const MAX_LIFELINES_PER_QUESTION = 2;
 export const NETWORK_GRACE_MS = 2_000;
+export const VOLUNTEER_PIN = "1729";
 
 export function getDefaultPointsForOrder(orderIndex: number): number {
   return DEFAULT_POINT_LADDER[orderIndex - 1] ?? 100;
+}
+
+export function getQuestionDurationMs(orderIndex?: number | null): number {
+  if (!orderIndex || orderIndex < 1) return QUESTION_DURATION_MS;
+  return QUESTION_DURATION_LADDER_MS[orderIndex - 1] ?? 45_000;
 }
 
 export function generateRoomCode(): string {
@@ -20,7 +32,7 @@ export function generateRoomCode(): string {
 }
 
 export function generateVolunteerPin(): string {
-  return String(Math.floor(1000 + Math.random() * 9000));
+  return VOLUNTEER_PIN;
 }
 
 export function canUseLifeline(
@@ -43,33 +55,42 @@ export function canUseLifeline(
 }
 
 /**
- * Computes the remaining milliseconds on the global 30s question clock.
+ * Computes the remaining milliseconds on the global question clock
+ * (30s -> 35s -> 40s -> 45s based on current_q_index).
  */
-export function computeGlobalRemainingMs(room: GameRoom, nowMs: number): number {
+export function computeGlobalRemainingMs(
+  room: Pick<GameRoom, "status" | "current_q_index" | "q_started_at" | "paused_remaining_ms">,
+  nowMs: number,
+  durationMs: number = getQuestionDurationMs(room.current_q_index)
+): number {
   if (room.status === "PAUSED") {
-    return Math.max(0, room.paused_remaining_ms ?? QUESTION_DURATION_MS);
+    return Math.max(0, room.paused_remaining_ms ?? durationMs);
   }
   if (room.status !== "ACTIVE" || !room.q_started_at) {
     return 0;
   }
   const elapsed = nowMs - new Date(room.q_started_at).getTime();
-  return Math.max(0, QUESTION_DURATION_MS - elapsed);
+  return Math.max(0, durationMs - elapsed);
 }
 
 /**
- * Computes the remaining milliseconds on a specific team's 30s question clock,
+ * Computes the remaining milliseconds on a specific team's question clock,
  * accounting for personal freezes during Phone-a-Friend.
  */
 export function computeTeamRemainingMs(
-  room: GameRoom,
-  team: Team | null,
-  nowMs: number
+  room: Pick<GameRoom, "status" | "current_q_index" | "q_started_at" | "paused_remaining_ms">,
+  team: Pick<
+    Team,
+    "active_lifeline" | "personal_remaining_ms" | "personal_timer_resumed_at"
+  > | null,
+  nowMs: number,
+  durationMs: number = getQuestionDurationMs(room.current_q_index)
 ): number {
   if (room.status === "PAUSED") {
     if (team?.personal_remaining_ms != null && !team.personal_timer_resumed_at) {
       return Math.max(0, team.personal_remaining_ms);
     }
-    return Math.max(0, room.paused_remaining_ms ?? QUESTION_DURATION_MS);
+    return Math.max(0, room.paused_remaining_ms ?? durationMs);
   }
   if (room.status !== "ACTIVE" || !room.q_started_at) {
     return 0;
@@ -87,7 +108,7 @@ export function computeTeamRemainingMs(
       return Math.max(0, team.personal_remaining_ms - elapsedAfterResume);
     }
   }
-  return computeGlobalRemainingMs(room, nowMs);
+  return computeGlobalRemainingMs(room, nowMs, durationMs);
 }
 
 /**
@@ -116,6 +137,7 @@ export function evaluateAnswer(
     shouldEliminate: false,
   };
 }
+
 export function getTotalScore(
   team: Pick<Team, "starting_score" | "kbc_score">
 ): number {

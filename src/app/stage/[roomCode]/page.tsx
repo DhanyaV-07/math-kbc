@@ -15,8 +15,8 @@ import { supabase } from "@/lib/supabase";
 import { MathText } from "@/components/math/MathText";
 import {
   computeGlobalRemainingMs,
+  getQuestionDurationMs,
   getTotalScore,
-  QUESTION_DURATION_MS,
   sortLeaderboard,
 } from "@/lib/game-engine/rules";
 import type { GameRoom, OptionLetter, Question, Team, TeamAnswer } from "@/lib/types";
@@ -33,7 +33,7 @@ export default function StageProjectorPage() {
   const [answers, setAnswers] = useState<TeamAnswer[]>([]);
   const [showQuestionView, setShowQuestionView] = useState(true);
   const [clockOffsetMs, setClockOffsetMs] = useState(0);
-  const [remainingMs, setRemainingMs] = useState(QUESTION_DURATION_MS);
+  const [remainingMs, setRemainingMs] = useState(getQuestionDurationMs(1));
 
   const currentQuestion = useMemo(() => {
     if (!room || room.current_q_index < 1) return null;
@@ -134,7 +134,7 @@ export default function StageProjectorPage() {
     };
   }, [room?.id]);
 
-  // Global 30s ticker
+  // Global escalating timer ticker (30s -> 35s -> 40s -> 45s via rules.ts)
   useEffect(() => {
     if (!room) return;
     const tick = () => {
@@ -176,7 +176,10 @@ export default function StageProjectorPage() {
   }
 
   const remainingSec = Math.ceil(remainingMs / 1000);
-  const pct = Math.min(100, Math.max(0, (remainingMs / QUESTION_DURATION_MS) * 100));
+  const questionDurationMs = getQuestionDurationMs(
+    currentQuestion?.order_index ?? room.current_q_index
+  );
+  const pct = Math.min(100, Math.max(0, (remainingMs / questionDurationMs) * 100));
   const inLiveRound = room.status !== "LOBBY" && room.status !== "COMPLETED";
 
   return (
@@ -226,7 +229,7 @@ export default function StageProjectorPage() {
         {/* LEFT: Big-Screen Question Display (NEVER shows private 50-50 hidden options) */}
         {showQuestionView && currentQuestion && inLiveRound && (
           <section className="lg:col-span-7 flex flex-col gap-5">
-            {/* Question Header & 30s Countdown */}
+            {/* Question Header & Countdown */}
             <div className="rounded-2xl bg-kbc-card/90 kbc-gold-border p-5 space-y-3">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-3">

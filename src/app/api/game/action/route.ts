@@ -6,12 +6,15 @@ import {
   computeTeamRemainingMs,
   generateRoomCode,
   generateVolunteerPin,
+  getQuestionDurationMs,
   NETWORK_GRACE_MS,
-  QUESTION_DURATION_MS,
+  VOLUNTEER_PIN,
 } from "@/lib/game-engine/rules";
 import type { GameRoom, OptionLetter, Question, Team } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
+// Adjust or remove if your Supabase project is not in Mumbai (ap-south-1)
+export const preferredRegion = "bom1";
 
 export async function GET() {
   return NextResponse.json({ serverTime: new Date().toISOString() });
@@ -394,8 +397,9 @@ export async function POST(req: NextRequest) {
         }
 
         if (room.status === "PAUSED") {
-          const remaining = room.paused_remaining_ms ?? QUESTION_DURATION_MS;
-          const adjustedStart = new Date(nowMs - (QUESTION_DURATION_MS - remaining)).toISOString();
+          const durationMs = getQuestionDurationMs(room.current_q_index);
+          const remaining = room.paused_remaining_ms ?? durationMs;
+          const adjustedStart = new Date(nowMs - (durationMs - remaining)).toISOString();
           const { data: updated, error } = await supabase
             .from("game_rooms")
             .update({
@@ -428,9 +432,23 @@ export async function POST(req: NextRequest) {
           return NextResponse.json({ error: "Invalid option selected." }, { status: 400 });
         }
 
-        const [{ data: room }, { data: team }] = await Promise.all([
-          supabase.from("game_rooms").select("*").eq("id", roomId).single<GameRoom>(),
-          supabase.from("teams").select("*").eq("id", teamId).single<Team>(),
+        const [{ data: room }, { data: team }, { data: existingAnswer }] = await Promise.all([
+          supabase
+            .from("game_rooms")
+            .select("status, current_q_index, q_started_at, paused_remaining_ms")
+            .eq("id", roomId)
+            .single(),
+          supabase
+            .from("teams")
+            .select("active_lifeline, personal_remaining_ms, personal_timer_resumed_at")
+            .eq("id", teamId)
+            .single(),
+          supabase
+            .from("team_answers")
+            .select("hidden_options")
+            .eq("team_id", teamId)
+            .eq("question_id", questionId)
+            .maybeSingle(),
         ]);
 
         if (!room || !team) {
@@ -447,13 +465,6 @@ export async function POST(req: NextRequest) {
             { status: 400 }
           );
         }
-
-        const { data: existingAnswer } = await supabase
-          .from("team_answers")
-          .select("*")
-          .eq("team_id", teamId)
-          .eq("question_id", questionId)
-          .maybeSingle();
 
         const { data: saved, error } = await supabase
           .from("team_answers")
@@ -599,7 +610,7 @@ export async function POST(req: NextRequest) {
         if (!room) return NextResponse.json({ error: "Room not found" }, { status: 404 });
 
         const isHost = hostPin ? verifyHostPin(hostPin) : false;
-        const isVolunteer = volunteerPin === room.volunteer_pin;
+        const isVolunteer = volunteerPin === VOLUNTEER_PIN;
         if (!isHost && !isVolunteer) {
           return NextResponse.json({ error: "Invalid Volunteer PIN" }, { status: 401 });
         }

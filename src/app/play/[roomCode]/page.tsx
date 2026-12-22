@@ -18,9 +18,9 @@ import { MathText } from "@/components/math/MathText";
 import {
   canUseLifeline,
   computePhoneCallRemainingMs,
+  getQuestionDurationMs,
   getTotalScore,
   MAX_LIFELINES_PER_QUESTION,
-  QUESTION_DURATION_MS,
 } from "@/lib/game-engine/rules";
 import { useParticipantGuard } from "@/lib/game-engine/useParticipantGuard";
 import type { GameRoom, OptionLetter, Question, Team, TeamAnswer } from "@/lib/types";
@@ -609,7 +609,10 @@ export default function PlayRoomPage() {
   // ---------------------------------------------------------------------------
   // SCREEN 2: Active Participant Game Screen (360px–430px Optimized)
   // ---------------------------------------------------------------------------
-  const timerPct = Math.min(100, Math.max(0, (remainingMs / QUESTION_DURATION_MS) * 100));
+  const questionDurationMs = getQuestionDurationMs(
+    currentQuestion?.order_index ?? room.current_q_index
+  );
+  const timerPct = Math.min(100, Math.max(0, (remainingMs / questionDurationMs) * 100));
   const lifelinesUsedWave = (myTeam.used_5050 ? 1 : 0) + (myTeam.used_phone ? 1 : 0);
   const optionText = (letter: OptionLetter) => {
     if (!currentQuestion) return "";
@@ -694,7 +697,7 @@ export default function PlayRoomPage() {
           </p>
           <div className="rounded-xl bg-kbc-navy/70 border border-indigo-500/30 p-3.5 text-left text-xs text-slate-300 space-y-1.5 w-full">
             <p className="font-bold text-amber-300">Quick Rules:</p>
-            <p>• 8 questions, 30s each. Your last tapped option at 0s counts!</p>
+            <p>• 8 questions — 30s / 35s / 40s / 45s (increases every 2 Qs). Last tap at 0s counts!</p>
             <p>• Wrong answer = -20% pts • No answer = -10 pts (no elimination).</p>
             <p>• 2 lifelines total for the wave: 50-50 and Phone a Friend.</p>
             <p>• Tab switch: 1st = warning, 2nd+ = -50 pts penalty.</p>
